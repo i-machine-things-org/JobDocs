@@ -1,0 +1,145 @@
+name: Release Cadence Check
+
+# Deterministic, no-AI check: is a release due on the bi-weekly cadence
+# (CLAUDE.md Rule 4)? Runs daily (not biweekly) so a missed/delayed run
+# doesn't push the real notification a week late -- the 14-day gate below is
+# what actually enforces the cadence, this schedule is just how often we
+# bother checking it.
+on:
+  schedule:
+    - cron: '0 15 * * *'  # Daily, 15:00 UTC
+  workflow_dispatch: {}
+
+# A scheduled run and a manual workflow_dispatch run can overlap; without
+# this, both could pass the "no current issue is open" gate before either
+# creates one, producing two release-due issues for the same cycle.
+# cancel-in-progress: false -- the second run should wait and then see the
+# first run's issue, not be killed mid-check.
+concurrency:
+  group: release-cadence-check
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Check release cadence
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          last_tag="$(git describe --tags --match 'v*' --abbrev=0 origin/master 2>/dev/null || true)"
+          if [ -z "$last_tag" ]; then
+            last_tag_date="$(git log --reverse --format=%cI origin/master | head -1)"
+            range="origin/master"
+            last_tag_label="the initial commit"
+          else
+            last_tag_date="$(git log -1 --format=%cI "$last_tag")"
+            range="$last_tag..origin/master"
+            last_tag_label="$last_tag"
+          fi
+
+          # Prefer the GitHub Release's own publish time over the tagged
+          # commit's date: this repo tags with a plain (non-annotated) `git
+          # tag` (CLAUDE.md Rule 4), which carries no timestamp of its own --
+          # only the underlying commit's date, which can predate when the tag
+          # was actually pushed (e.g. a release cut some days after the last
+          # merge). Using the commit's date there would wrongly judge a
+          # just-shipped release as not covering an issue opened after that
+          # commit was made. Falls back to the commit date if no Release
+          # exists yet (e.g. build-release.yml hasn't finished, or there's no
+          # tag at all).
+          last_tag_epoch=""
+          if [ -n "$last_tag" ]; then
+            published_at="$(gh release view "$last_tag" --json publishedAt --jq '.publishedAt' 2>/dev/null || true)"
+            if [ -n "$published_at" ]; then
+              last_tag_epoch="$(date -u -d "$published_at" +%s)"
+            fi
+          fi
+          if [ -z "$last_tag_epoch" ]; then
+            last_tag_epoch="$(date -u -d "$last_tag_date" +%s)"
+          fi
+
+          # Auto-resolve stale recommendations: if a release already shipped
+          # since an open issue was filed, its own ask has been satisfied even
+          # if nobody remembered to close it -- and left open, it would
+          # otherwise suppress every future recommendation forever (see the
+          # "already open" skip below). Paginates through every open
+          # release-due issue, not just the newest -- more than one can exist
+          # (e.g. a leftover from before the concurrency guard above existed).
+          # Captured into a variable (not looped via process substitution)
+          # so `set -e` still catches a failing `gh api` call -- a failure
+          # inside `< <(...)` is silently swallowed by bash, but a failing
+          # command substitution assigned to a variable is not.
+          issues_tsv="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues?labels=release-due&state=open&per_page=100" \
+                          --jq '.[] | select(.pull_request == null) | [.number, .created_at] | @tsv')"
+          current_issue_open=false
+          while IFS=$'\t' read -r issue_number issue_created_at; do
+            [ -z "$issue_number" ] && continue
+            issue_epoch="$(date -u -d "$issue_created_at" +%s)"
+            if [ "$issue_epoch" -lt "$last_tag_epoch" ]; then
+              gh issue close "$issue_number" --comment "Resolved -- $last_tag_label shipped since this was filed."
+            else
+              current_issue_open=true
+            fi
+          done <<< "$issues_tsv"
+
+          if [ "$current_issue_open" = true ]; then
+            echo "A current release-due issue is already open -- skipping."
+            exit 0
+          fi
+
+          days_since=$(( ( $(date -u +%s) - last_tag_epoch ) / 86400 ))
+          commit_count="$(git log $range --oneline | wc -l)"
+          echo "Last release: $last_tag_label ($days_since days ago); $commit_count commit(s) since."
+
+          if [ "$days_since" -lt 14 ] || [ "$commit_count" -eq 0 ]; then
+            echo "Not due yet -- needs 14+ days AND at least one commit since the last release. Skipping."
+            exit 0
+          fi
+
+          gh label create release-due --color FBCA04 \
+            --description "Scheduled release-cadence check (CLAUDE.md Rule 4)" --force >/dev/null 2>&1 || true
+
+          subjects="$(git log $range --format='%s')"
+          feat_count="$(echo "$subjects" | grep -c '^feat:' || true)"
+          fix_count="$(echo "$subjects" | grep -c '^fix:' || true)"
+          if [ "$feat_count" -gt 0 ]; then
+            bump="MINOR"
+          else
+            bump="PATCH"
+          fi
+
+          body="$(cat <<EOF
+          Bi-weekly release check: **$commit_count commit(s)** merged to \`master\` since \`$last_tag_label\` ($days_since days ago).
+
+          - \`feat:\` commits: $feat_count
+          - \`fix:\` commits: $fix_count
+          - Recommended bump: **$bump**
+
+          <details><summary>Commits since last release</summary>
+
+          \`\`\`
+          $(git log $range --format='- %s (%h)')
+          \`\`\`
+
+          </details>
+
+          Per CLAUDE.md Rule 6, tagging still needs an explicit human go/no-go -- this issue is the trigger to start that review, not an automatic release. Close this once a release is cut (or once you've decided to skip this cycle).
+          EOF
+          )"
+
+          gh issue create \
+            --title "Release due: recommend $bump bump ($commit_count commit(s) pending)" \
+            --label release-due \
+            --body "$body"

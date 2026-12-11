@@ -27,21 +27,21 @@ from modules.reporting.reports.base import ReportDefinition
 
 def test_group_rows_by_department_preserves_first_seen_order():
     rows = [
-        ['Adams', 'MACHINING'],
-        ['Baker', 'WELDING'],
-        ['Carter', 'MACHINING'],
+        ['Bugs', 'MACHINING'],
+        ['Daffy', 'WELDING'],
+        ['Elmer', 'MACHINING'],
     ]
     groups = _group_rows_by_department(rows, department_col=1)
     assert [dept for dept, _ in groups] == ['MACHINING', 'WELDING']
-    assert groups[0][1] == [['Adams', 'MACHINING'], ['Carter', 'MACHINING']]
-    assert groups[1][1] == [['Baker', 'WELDING']]
+    assert groups[0][1] == [['Bugs', 'MACHINING'], ['Elmer', 'MACHINING']]
+    assert groups[1][1] == [['Daffy', 'WELDING']]
 
 
 def test_group_rows_by_department_gives_blank_department_its_own_group():
-    rows = [['Adams', ''], ['Baker', 'WELDING']]
+    rows = [['Bugs', ''], ['Daffy', 'WELDING']]
     groups = _group_rows_by_department(rows, department_col=1)
-    assert groups[0] == ('(No Department)', [['Adams', '']])
-    assert groups[1] == ('WELDING', [['Baker', 'WELDING']])
+    assert groups[0] == ('(No Department)', [['Bugs', '']])
+    assert groups[1] == ('WELDING', [['Daffy', 'WELDING']])
 
 
 def test_safe_sheet_name_strips_invalid_excel_characters():
@@ -76,8 +76,8 @@ def test_department_average_row_labels_first_column_and_averages_numeric_columns
     # average cleanly; mixed column (3) has one non-numeric entry and must
     # stay blank rather than averaging only the numeric subset.
     rows = [
-        ['Adams', '10', '75.0', 'N/A'],
-        ['Baker', '20', '85.0', '5'],
+        ['Bugs', '10', '75.0', 'N/A'],
+        ['Daffy', '20', '85.0', '5'],
     ]
     avg = _department_average_row(rows)
     assert avg[0] == 'Department Average'
@@ -95,8 +95,8 @@ def test_department_average_row_excludes_blank_cells_without_voiding_the_column(
     # blank Adj Hrs) -- it must be excluded from the average, not void the
     # whole column the way a genuine non-numeric anomaly ('N/A') still does.
     rows = [
-        ['Adams', '10.0', ''],
-        ['Baker', '20.0', '5.0'],
+        ['Bugs', '10.0', ''],
+        ['Daffy', '20.0', '5.0'],
     ]
     avg = _department_average_row(rows)
     assert avg[1] == 15.0
@@ -108,8 +108,8 @@ def test_department_average_row_restricts_to_average_columns():
     # average_columns -- must stay blank even though it would otherwise
     # pass the numeric check. Column 2 ('hours') is included and averages.
     rows = [
-        ['Adams', '30101', '10.0'],
-        ['Baker', '30102', '20.0'],
+        ['Bugs', '30101', '10.0'],
+        ['Daffy', '30102', '20.0'],
     ]
     avg = _department_average_row(rows, average_columns={2})
     assert avg[1] == ''
@@ -128,7 +128,7 @@ def _report_def(**overrides):
 def test_write_xlsx_report_sheet_includes_average_row_and_table():
     wb = Workbook()
     ws = wb.active
-    data_rows = [['Adams', 'MACHINING', '10.00'], ['Baker', 'MACHINING', '20.00']]
+    data_rows = [['Bugs', 'MACHINING', '10.00'], ['Daffy', 'MACHINING', '20.00']]
     _write_xlsx_report_sheet(
         ws, title_block=[['Title'], []], headers=['Employee', 'Department', 'Hours'],
         data_rows=data_rows, report_def=_report_def(),
@@ -147,7 +147,7 @@ def test_average_row_bold_font_lands_on_the_average_row_not_the_blank_spacer():
     # silently never bolding the real average row.
     wb = Workbook()
     ws = wb.active
-    data_rows = [['Adams', 'MACHINING', '10.00'], ['Baker', 'MACHINING', '20.00']]
+    data_rows = [['Bugs', 'MACHINING', '10.00'], ['Daffy', 'MACHINING', '20.00']]
     _write_xlsx_report_sheet(
         ws, title_block=[['Title'], []], headers=['Employee', 'Department', 'Hours'],
         data_rows=data_rows, report_def=_report_def(),
@@ -162,7 +162,7 @@ def test_average_row_bold_font_lands_on_the_average_row_not_the_blank_spacer():
 def test_write_xlsx_report_sheet_without_average_row_matches_old_single_sheet_behavior():
     wb = Workbook()
     ws = wb.active
-    data_rows = [['Adams', 'MACHINING', '10.00']]
+    data_rows = [['Bugs', 'MACHINING', '10.00']]
     _write_xlsx_report_sheet(
         ws, title_block=[['Title'], []], headers=['Employee', 'Department', 'Hours'],
         data_rows=data_rows, report_def=_report_def(),
@@ -185,7 +185,7 @@ def test_pct_eff_columns_get_percent_display_format():
     ws = wb.active
     _write_xlsx_report_sheet(
         ws, title_block=[['Title'], []], headers=report_def.headers,
-        data_rows=[['Adams', '136.9', '10.00']], report_def=report_def,
+        data_rows=[['Bugs', '136.9', '10.00']], report_def=report_def,
     )
     data_row = list(ws.iter_rows())[-1]
     pct_cell, hours_cell = data_row[1], data_row[2]
@@ -196,13 +196,119 @@ def test_pct_eff_columns_get_percent_display_format():
     assert hours_cell.number_format != '0"%"'
 
 
+def test_freeze_panes_pins_title_block_and_header_row():
+    # title_block has 2 rows (a title line + a blank spacer) -> headers land
+    # on row 3 -> data starts row 4, which is exactly what should stay
+    # scrollable while rows 1-3 stay pinned in Excel.
+    report_def = _report_def()
+    wb = Workbook()
+    ws = wb.active
+    _write_xlsx_report_sheet(
+        ws, title_block=[['Title'], []], headers=['Employee', 'Department', 'Hours'],
+        data_rows=[['Bugs', 'MACHINING', '10.00']], report_def=report_def,
+    )
+    assert ws.freeze_panes == 'A4'
+
+
+def test_freeze_panes_applies_to_every_department_tab():
+    # _write_xlsx_report_sheet() is called once per department tab -- the
+    # freeze must be set independently on each worksheet it writes, not just
+    # the first.
+    report_def = _report_def()
+    wb = Workbook()
+    for i, (title_block, sheet_name) in enumerate([
+        ([['Title A'], []], 'A'), ([['Title B'], [], []], 'B'),
+    ]):
+        ws = wb.active if i == 0 else wb.create_sheet()
+        ws.title = sheet_name
+        _write_xlsx_report_sheet(
+            ws, title_block=title_block, headers=['Employee', 'Department', 'Hours'],
+            data_rows=[['Bugs', 'MACHINING', '10.00']], report_def=report_def,
+            table_name=f"ReportTable{i + 1}",
+        )
+    assert wb['A'].freeze_panes == 'A4'
+    assert wb['B'].freeze_panes == 'A5'
+
+
+def test_job_link_map_adds_hyperlink_and_blue_underline_font():
+    report_def = _report_def(
+        columns=('job', 'description'), headers=['Job', 'Description'], job_number_column='job',
+    )
+    wb = Workbook()
+    ws = wb.active
+    _write_xlsx_report_sheet(
+        ws, title_block=[['Title'], []], headers=report_def.headers,
+        data_rows=[['30309', 'Bracket']], report_def=report_def,
+        job_link_map={'30309': 'file:///C:/Jobs/30309'},
+    )
+    job_cell = list(ws.iter_rows())[-1][0]
+    assert job_cell.hyperlink.target == 'file:///C:/Jobs/30309'
+    assert job_cell.font.underline == 'single'
+
+
+def test_job_link_map_leaves_unresolved_cell_plain():
+    report_def = _report_def(
+        columns=('job', 'description'), headers=['Job', 'Description'], job_number_column='job',
+    )
+    wb = Workbook()
+    ws = wb.active
+    _write_xlsx_report_sheet(
+        ws, title_block=[['Title'], []], headers=report_def.headers,
+        data_rows=[['99999', 'Bracket']], report_def=report_def,
+        job_link_map={},
+    )
+    job_cell = list(ws.iter_rows())[-1][0]
+    assert job_cell.hyperlink is None
+
+
+def test_job_and_drawing_links_both_apply_independently_in_the_same_row():
+    # Regression guard: job_link_map (value-keyed) and drawing_links
+    # (row-indexed) are applied via separate mechanisms -- each column must
+    # get ONLY its own source's styling, never the other's.
+    report_def = _report_def(
+        columns=('job', 'drawing', 'description'), headers=['Job', 'Drawing', 'Description'],
+        job_number_column='job', drawing_column='drawing',
+    )
+    wb = Workbook()
+    ws = wb.active
+    _write_xlsx_report_sheet(
+        ws, title_block=[['Title'], []], headers=report_def.headers,
+        data_rows=[['30309', 'DWG-A', 'Bracket']], report_def=report_def,
+        job_link_map={'30309': 'file:///C:/Jobs/30309'},
+        drawing_links=['file:///C:/Blueprints/DWG-A.pdf'],
+    )
+    job_cell, drawing_cell, desc_cell = list(ws.iter_rows())[-1]
+    assert job_cell.hyperlink.target == 'file:///C:/Jobs/30309'
+    assert drawing_cell.hyperlink.target == 'file:///C:/Blueprints/DWG-A.pdf'
+    assert desc_cell.hyperlink is None
+
+
+def test_no_job_number_column_means_no_hyperlink_even_with_a_populated_map():
+    # A map keyed by values that happen to coincide with some other column
+    # must never be consulted when the report type has no job_number_column
+    # declared at all (default None).
+    report_def = _report_def(
+        columns=('employee', 'department', 'hours'), headers=['Employee', 'Department', 'Hours'],
+    )
+    wb = Workbook()
+    ws = wb.active
+    _write_xlsx_report_sheet(
+        ws, title_block=[['Title'], []], headers=report_def.headers,
+        data_rows=[['Bugs', 'MACHINING', '10.00']], report_def=report_def,
+        job_link_map={'Bugs': 'file:///C:/should/not/apply'},
+    )
+    for row in ws.iter_rows():
+        for cell in row:
+            assert cell.hyperlink is None
+
+
 def test_pct_eff_format_applied_to_average_row_too():
     report_def = _report_def(
         columns=('employee', 'department', 'run_pct_eff'),
         headers=['Employee', 'Department', 'Run % Eff'],
         average_columns=('run_pct_eff',),
     )
-    data_rows = [['Adams', 'MACHINING', '50.0'], ['Baker', 'MACHINING', '150.0']]
+    data_rows = [['Bugs', 'MACHINING', '50.0'], ['Daffy', 'MACHINING', '150.0']]
     wb = Workbook()
     ws = wb.active
     _write_xlsx_report_sheet(

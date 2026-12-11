@@ -1,7 +1,7 @@
 """Shared shape every report type in modules/reporting/reports/ declares once.
 
 Deliberately no PyQt imports here -- this package stays UI-framework-agnostic,
-matching db_integration.py's existing boundary. resize_mode is a
+matching shared/jobboss_db.py's existing boundary. resize_mode is a
 plain string ("stretch"/"interactive"); modules/reporting/module.py is the one
 place that translates it to a QHeaderView.ResizeMode value.
 """
@@ -70,3 +70,33 @@ class ReportDefinition:
     # summary. None (the default) means no footer. Export-only, not shown in
     # the on-screen report_table.
     footer_lines: Optional[List[str]] = None
+    # Column KEY (subset of `columns`) holding a job number that can be
+    # resolved to that job's folder on disk. xlsx export only: when set,
+    # module.py best-effort turns that column's cells into a clickable
+    # hyperlink opening the job folder, via the local SQLite search index --
+    # a cell for a job the index can't resolve (not yet indexed, no folder
+    # on disk under that number, etc.) just stays plain text. None (the
+    # default) means no report type's columns get this treatment.
+    job_number_column: Optional[str] = None
+    # Column KEY (subset of `columns`) holding a drawing number that can be
+    # resolved to its blueprint PDF on disk -- same xlsx-only, best-effort
+    # hyperlink treatment as job_number_column, via SearchIndex.
+    # find_blueprint_pdf()/find_blueprint_pdfs(), but checked against
+    # bp_files (and, as a fallback, the resolved job's own folder) instead
+    # of the jobs table. Internal export only: module.py's
+    # _effective_report_def() clears this (like job_number_column) for a
+    # customer-facing export -- a local filesystem path has no meaning, and
+    # is a minor information leak, once the file leaves this machine. None
+    # (the default) means no report type's columns get this treatment.
+    drawing_column: Optional[str] = None
+    # Column KEYS (subset of `columns`) to drop from every export format
+    # when the Reports tab's "Customer-Facing Export" checkbox is checked --
+    # e.g. an internal classification code, the (redundant once the file is
+    # scoped to one customer) Customer column, or free-text shop-floor notes
+    # not meant to leave the building. module.py also unconditionally clears
+    # job_number_column for a customer-facing export (job-folder links are a
+    # local filesystem path, meaningless -- and a minor information leak --
+    # outside this machine). An empty tuple (the default) means this report
+    # type has no customer-facing variant at all; the checkbox is disabled
+    # for it (see ReportingModule._update_filter_enabled_state).
+    customer_facing_hidden_columns: Tuple[str, ...] = ()
