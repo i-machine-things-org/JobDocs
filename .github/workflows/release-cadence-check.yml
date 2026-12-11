@@ -10,6 +10,15 @@ on:
     - cron: '0 15 * * *'  # Daily, 15:00 UTC
   workflow_dispatch: {}
 
+# A scheduled run and a manual workflow_dispatch run can overlap; without
+# this, both could pass the "no current issue is open" gate before either
+# creates one, producing two release-due issues for the same cycle.
+# cancel-in-progress: false -- the second run should wait and then see the
+# first run's issue, not be killed mid-check.
+concurrency:
+  group: release-cadence-check
+  cancel-in-progress: false
+
 permissions:
   contents: read
   issues: write
@@ -39,23 +48,55 @@ jobs:
             range="$last_tag..origin/master"
             last_tag_label="$last_tag"
           fi
-          last_tag_epoch="$(date -u -d "$last_tag_date" +%s)"
 
-          # Auto-resolve a stale recommendation: if a release already shipped
+          # Prefer the GitHub Release's own publish time over the tagged
+          # commit's date: this repo tags with a plain (non-annotated) `git
+          # tag` (CLAUDE.md Rule 4), which carries no timestamp of its own --
+          # only the underlying commit's date, which can predate when the tag
+          # was actually pushed (e.g. a release cut some days after the last
+          # merge). Using the commit's date there would wrongly judge a
+          # just-shipped release as not covering an issue opened after that
+          # commit was made. Falls back to the commit date if no Release
+          # exists yet (e.g. build-release.yml hasn't finished, or there's no
+          # tag at all).
+          last_tag_epoch=""
+          if [ -n "$last_tag" ]; then
+            published_at="$(gh release view "$last_tag" --json publishedAt --jq '.publishedAt' 2>/dev/null || true)"
+            if [ -n "$published_at" ]; then
+              last_tag_epoch="$(date -u -d "$published_at" +%s)"
+            fi
+          fi
+          if [ -z "$last_tag_epoch" ]; then
+            last_tag_epoch="$(date -u -d "$last_tag_date" +%s)"
+          fi
+
+          # Auto-resolve stale recommendations: if a release already shipped
           # since an open issue was filed, its own ask has been satisfied even
           # if nobody remembered to close it -- and left open, it would
           # otherwise suppress every future recommendation forever (see the
-          # "already open" skip below).
-          existing_json="$(gh issue list --label release-due --state open --json number,createdAt --jq '.[0] // empty')"
-          if [ -n "$existing_json" ]; then
-            existing_number="$(echo "$existing_json" | jq -r '.number')"
-            existing_epoch="$(date -u -d "$(echo "$existing_json" | jq -r '.createdAt')" +%s)"
-            if [ "$existing_epoch" -lt "$last_tag_epoch" ]; then
-              gh issue close "$existing_number" --comment "Resolved -- $last_tag_label shipped since this was filed."
+          # "already open" skip below). Paginates through every open
+          # release-due issue, not just the newest -- more than one can exist
+          # (e.g. a leftover from before the concurrency guard above existed).
+          # Captured into a variable (not looped via process substitution)
+          # so `set -e` still catches a failing `gh api` call -- a failure
+          # inside `< <(...)` is silently swallowed by bash, but a failing
+          # command substitution assigned to a variable is not.
+          issues_tsv="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues?labels=release-due&state=open&per_page=100" \
+                          --jq '.[] | select(.pull_request == null) | [.number, .created_at] | @tsv')"
+          current_issue_open=false
+          while IFS=$'\t' read -r issue_number issue_created_at; do
+            [ -z "$issue_number" ] && continue
+            issue_epoch="$(date -u -d "$issue_created_at" +%s)"
+            if [ "$issue_epoch" -lt "$last_tag_epoch" ]; then
+              gh issue close "$issue_number" --comment "Resolved -- $last_tag_label shipped since this was filed."
             else
-              echo "Release-due issue #$existing_number is already open and still current -- skipping."
-              exit 0
+              current_issue_open=true
             fi
+          done <<< "$issues_tsv"
+
+          if [ "$current_issue_open" = true ]; then
+            echo "A current release-due issue is already open -- skipping."
+            exit 0
           fi
 
           days_since=$(( ( $(date -u +%s) - last_tag_epoch ) / 86400 ))
