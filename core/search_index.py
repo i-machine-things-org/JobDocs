@@ -948,6 +948,92 @@ class SearchIndex:
         display_customer = f"[ITAR] {row['customer']}" if prefix == 'ITAR' else row['customer']
         return {'customer': display_customer, 'path': row['path']}
 
+    def find_jobs_by_numbers(self, job_numbers: List[str]) -> Dict[str, Dict]:
+        """Batched form of find_job_by_number() for resolving many job numbers
+        at once (e.g. one Reports-tab export) without opening a separate
+        connection per row. Returns a dict keyed by job_number (as given --
+        case preserved) to {'customer', 'path'} for every number a match was
+        found for; a number with no match is simply absent, same "confirmed
+        no match" semantics as find_job_by_number()'s None return.
+        """
+        unique = sorted({jn for jn in job_numbers if jn})
+        if not unique:
+            return {}
+        results: Dict[str, Dict] = {}
+        with closing(self._connect(timeout=5.0)) as conn:
+            for job_number in unique:
+                row = conn.execute(
+                    "SELECT * FROM jobs WHERE job_number = ? COLLATE NOCASE"
+                    " ORDER BY mtime DESC LIMIT 1",
+                    (job_number,),
+                ).fetchone()
+                if row is not None:
+                    prefix = row['prefix']
+                    display_customer = f"[ITAR] {row['customer']}" if prefix == 'ITAR' else row['customer']
+                    results[job_number] = {'customer': display_customer, 'path': row['path']}
+        return results
+
+    def find_blueprint_pdf(self, drawing: str) -> Optional[Dict]:
+        """Return the most recently indexed blueprint PDF whose filename
+        contains `drawing` as a case-insensitive substring, or None if
+        there's confirmed no match.
+
+        Same "drawing number somewhere in the filename" convention
+        modules/job/module.py's own pre-existing-drawing matcher already
+        uses when linking a dropped/pre-existing blueprint into a new job
+        (`if drawing_lower in bp_name and bp_name.endswith('.pdf')`) --
+        there's no drawing-number-based naming/folder convention enforced
+        anywhere, so a substring match against the free-form filename is
+        the only thing to go on. Unlike search_bp() (generic substring
+        search across every blueprint file, returning only a containing
+        directory), this is scoped to PDFs specifically and returns the
+        actual file path -- filename isn't part of search_bp()'s own return
+        shape, only dir_path.
+
+        Raises sqlite3.Error on query failure so callers can distinguish a
+        failed lookup from a confirmed no-match, same contract as
+        find_job_by_number().
+        """
+        if not drawing:
+            return None
+        escaped = _escape_like(drawing)
+        like = f'%{escaped}%'
+        with closing(self._connect(timeout=5.0)) as conn:
+            row = conn.execute(
+                "SELECT * FROM bp_files WHERE filename LIKE ? ESCAPE '\\' COLLATE NOCASE"
+                " AND filename LIKE '%.pdf' ESCAPE '\\' COLLATE NOCASE"
+                " ORDER BY mtime DESC LIMIT 1",
+                (like,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {'path': os.path.join(row['dir_path'], row['filename'])}
+
+    def find_blueprint_pdfs(self, drawings: List[str]) -> Dict[str, Dict]:
+        """Batched form of find_blueprint_pdf() for resolving many drawing
+        numbers at once without opening a separate connection per row, same
+        reasoning as find_jobs_by_numbers(). Returns a dict keyed by drawing
+        (as given -- case preserved) to {'path'} for every drawing a PDF was
+        found for; a drawing with no match is simply absent.
+        """
+        unique = sorted({d for d in drawings if d})
+        if not unique:
+            return {}
+        results: Dict[str, Dict] = {}
+        with closing(self._connect(timeout=5.0)) as conn:
+            for drawing in unique:
+                escaped = _escape_like(drawing)
+                like = f'%{escaped}%'
+                row = conn.execute(
+                    "SELECT * FROM bp_files WHERE filename LIKE ? ESCAPE '\\' COLLATE NOCASE"
+                    " AND filename LIKE '%.pdf' ESCAPE '\\' COLLATE NOCASE"
+                    " ORDER BY mtime DESC LIMIT 1",
+                    (like,),
+                ).fetchone()
+                if row is not None:
+                    results[drawing] = {'path': os.path.join(row['dir_path'], row['filename'])}
+        return results
+
     def search_jobs(
         self,
         term: str,

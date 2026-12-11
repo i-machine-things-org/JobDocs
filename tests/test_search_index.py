@@ -44,6 +44,19 @@ def _insert_job(
         )
 
 
+def _insert_bp_file(
+    index, *, prefix='BP', customer='Acme', filename='DWG-A.pdf',
+    dir_path=None, rel_path='.', mtime=1.0,
+):
+    name_no_ext = filename.rsplit('.', 1)[0]
+    with sqlite3.connect(str(index._db_path)) as conn:
+        conn.execute(
+            """INSERT INTO bp_files (prefix, customer, filename, name_no_ext, dir_path, rel_path, mtime)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (prefix, customer, filename, name_no_ext, dir_path or f'C:/Blueprints/{customer}', rel_path, mtime),
+        )
+
+
 class TestFindJobByNumber:
     def test_no_match_returns_none(self, tmp_path):
         index = _make_index(tmp_path)
@@ -88,6 +101,66 @@ class TestFindJobByNumber:
             conn.execute("DROP TABLE jobs")
         with pytest.raises(sqlite3.Error):
             index.find_job_by_number('12345')
+
+
+class TestFindBlueprintPdf:
+    def test_no_match_returns_none(self, tmp_path):
+        index = _make_index(tmp_path)
+        assert index.find_blueprint_pdf('DWG-999') is None
+
+    def test_substring_match_builds_full_path(self, tmp_path):
+        index = _make_index(tmp_path)
+        _insert_bp_file(index, filename='DRAWINGS DWG-2393 BRACKET.pdf', dir_path='C:/Blueprints/Acme')
+        match = index.find_blueprint_pdf('DWG-2393')
+        assert match == {'path': os.path.join('C:/Blueprints/Acme', 'DRAWINGS DWG-2393 BRACKET.pdf')}
+
+    def test_match_is_case_insensitive(self, tmp_path):
+        index = _make_index(tmp_path)
+        _insert_bp_file(index, filename='dwg-a.pdf')
+        assert index.find_blueprint_pdf('DWG-A') is not None
+
+    def test_non_pdf_file_is_ignored(self, tmp_path):
+        # A matching CAD source file (.STEP/.mcam) must not be linked to --
+        # only an actual PDF counts as "the drawing".
+        index = _make_index(tmp_path)
+        _insert_bp_file(index, filename='DWG-A.STEP')
+        assert index.find_blueprint_pdf('DWG-A') is None
+
+    def test_blank_drawing_returns_none(self, tmp_path):
+        index = _make_index(tmp_path)
+        _insert_bp_file(index, filename='DWG-A.pdf')
+        assert index.find_blueprint_pdf('') is None
+
+    def test_returns_most_recent_on_multiple_matches(self, tmp_path):
+        index = _make_index(tmp_path)
+        _insert_bp_file(index, filename='DWG-A rev1.pdf', dir_path='C:/Old', mtime=1.0)
+        _insert_bp_file(index, filename='DWG-A rev2.pdf', dir_path='C:/New', mtime=2.0)
+        match = index.find_blueprint_pdf('DWG-A')
+        assert match['path'] == os.path.join('C:/New', 'DWG-A rev2.pdf')
+
+    def test_query_failure_raises_instead_of_returning_none(self, tmp_path):
+        index = _make_index(tmp_path)
+        with sqlite3.connect(str(index._db_path)) as conn:
+            conn.execute("DROP TABLE bp_files")
+        with pytest.raises(sqlite3.Error):
+            index.find_blueprint_pdf('DWG-A')
+
+
+class TestFindBlueprintPdfs:
+    def test_batched_lookup_matches_individual_results(self, tmp_path):
+        index = _make_index(tmp_path)
+        _insert_bp_file(index, filename='DWG-A.pdf', dir_path='C:/Blueprints/Acme')
+        _insert_bp_file(index, filename='DWG-B.pdf', dir_path='C:/Blueprints/Acme')
+        found = index.find_blueprint_pdfs(['DWG-A', 'DWG-B', 'DWG-NOPE'])
+        assert found == {
+            'DWG-A': {'path': os.path.join('C:/Blueprints/Acme', 'DWG-A.pdf')},
+            'DWG-B': {'path': os.path.join('C:/Blueprints/Acme', 'DWG-B.pdf')},
+        }
+
+    def test_empty_or_blank_input_returns_empty(self, tmp_path):
+        index = _make_index(tmp_path)
+        assert index.find_blueprint_pdfs([]) == {}
+        assert index.find_blueprint_pdfs(['', None]) == {}
 
 
 class TestIsPopulated:
