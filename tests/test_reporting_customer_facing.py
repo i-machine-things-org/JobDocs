@@ -499,31 +499,36 @@ class _FakeLabel:
 
 
 class _FakeSignal:
-    def connect(self, *_args):
-        pass
-
-
-def test_generate_report_forces_exclude_assemblies_for_customer_facing(tmp_path, monkeypatch):
-    """A customer-facing export must never include assembly sub-jobs (e.g.
-    "30274A" under parent "30274") -- the query filter has to be forced
-    regardless of what the separate "Exclude assembly sub-jobs" checkbox
-    shows, since a customer-facing run's on-screen report and export both
-    come from the same generate_report() query. Uses lightweight fake
-    widgets (plain attribute access, no real Qt needed) since
-    generate_report() only ever calls isChecked()/currentText()/setText()/
-    setEnabled() on them.
+    """Stores the connected slot so a test can fire it manually -- simulates
+    the worker's success/error signal actually completing, rather than just
+    being connected and never invoked (which would silently skip whatever
+    _on_report_rows()/_on_report_error() themselves do, e.g. committing
+    self._last_*).
     """
-    cf_root = tmp_path / 'customer_files'
-    cf_root.mkdir()
-    ctx = _make_app_context(tmp_path, cf_root)
 
-    captured = {}
+    def __init__(self):
+        self._slot = None
 
+    def connect(self, slot):
+        self._slot = slot
+
+    def emit(self, *args):
+        self._slot(*args)
+
+
+def _wire_fake_worker(monkeypatch, captured):
+    """Patches _ReportWorker with a fake that records its filters and
+    stashes itself in captured['worker'] so a test can manually fire
+    .success.emit(rows) or .error.emit(message) afterward, to exercise
+    _on_report_rows()/_on_report_error() for real rather than just checking
+    what generate_report() constructed the worker with.
+    """
     class _FakeWorker:
         def __init__(self, settings, report_type, filters):
             captured['filters'] = filters
             self.success = _FakeSignal()
             self.error = _FakeSignal()
+            captured['worker'] = self
 
         def start(self):
             pass
@@ -531,6 +536,22 @@ def test_generate_report_forces_exclude_assemblies_for_customer_facing(tmp_path,
     monkeypatch.setattr(reporting_module, '_ReportWorker', _FakeWorker)
     monkeypatch.setattr(reporting_module, 'is_configured', lambda settings: True)
 
+
+def test_generate_report_forces_exclude_assemblies_for_customer_facing(qapp, tmp_path, monkeypatch):
+    """A customer-facing export must never include assembly sub-jobs (e.g.
+    "30274A" under parent "30274") -- the query filter has to be forced
+    regardless of what the separate "Exclude assembly sub-jobs" checkbox
+    shows, since a customer-facing run's on-screen report and export both
+    come from the same generate_report() query.
+    """
+    cf_root = tmp_path / 'customer_files'
+    cf_root.mkdir()
+    ctx = _make_app_context(tmp_path, cf_root)
+
+    captured = {}
+    _wire_fake_worker(monkeypatch, captured)
+
+    report_def = REPORTS['Job Report']
     mod = ReportingModule()
     mod.initialize(ctx)
     mod.report_type_combo = _FakeCombo('Job Report')
@@ -541,10 +562,15 @@ def test_generate_report_forces_exclude_assemblies_for_customer_facing(tmp_path,
     mod.report_status_label = _FakeLabel()
     mod._selected_customers = ['Acme']
     mod._selected_employees = []
+    mod.report_table = QTableWidget()
 
     mod.generate_report()
 
     assert captured['filters'].get('exclude_assemblies') is True
+    # Not yet committed -- see test_generate_report_does_not_commit_metadata_until_success.
+    assert mod._last_customer_facing is False
+
+    captured['worker'].success.emit([{key: '' for key in report_def.columns}])
     assert mod._last_customer_facing is True
 
 
@@ -554,18 +580,7 @@ def test_generate_report_respects_unchecked_exclude_assemblies_when_not_customer
     ctx = _make_app_context(tmp_path, cf_root)
 
     captured = {}
-
-    class _FakeWorker:
-        def __init__(self, settings, report_type, filters):
-            captured['filters'] = filters
-            self.success = _FakeSignal()
-            self.error = _FakeSignal()
-
-        def start(self):
-            pass
-
-    monkeypatch.setattr(reporting_module, '_ReportWorker', _FakeWorker)
-    monkeypatch.setattr(reporting_module, 'is_configured', lambda settings: True)
+    _wire_fake_worker(monkeypatch, captured)
 
     mod = ReportingModule()
     mod.initialize(ctx)
@@ -581,3 +596,63 @@ def test_generate_report_respects_unchecked_exclude_assemblies_when_not_customer
     mod.generate_report()
 
     assert 'exclude_assemblies' not in captured['filters']
+
+
+def test_generate_report_does_not_commit_metadata_until_success(qapp, tmp_path, monkeypatch):
+    """Regression guard (CodeRabbit finding on PR #357): generate_report()
+    must not update self._last_* (report_type/filters/customer_facing/
+    department_split) until the query actually succeeds. Previously these
+    were set synchronously in generate_report() itself, before the worker
+    even ran -- so switching to Customer-Facing Export for a different
+    customer, generating, and having THAT query fail left report_table's
+    STALE rows from the previous successful (possibly multi-customer,
+    non-customer-facing) run paired with the NEW request's already-updated
+    metadata. export_report()'s only guard is rowCount() == 0, which the
+    stale rows don't trip -- so the stale rows could get exported into a
+    file named/stripped for the new (wrong) customer, with the Customer ID
+    column already gone. Setting self._last_* only inside _on_report_rows()
+    (which only ever runs on confirmed success) makes the pairing atomic.
+    """
+    cf_root = tmp_path / 'customer_files'
+    cf_root.mkdir()
+    ctx = _make_app_context(tmp_path, cf_root)
+
+    captured = {}
+    _wire_fake_worker(monkeypatch, captured)
+
+    report_def = REPORTS['Job Report']
+    mod = ReportingModule()
+    mod.initialize(ctx)
+    mod.report_type_combo = _FakeCombo('Job Report')
+    mod.customer_facing_check = _FakeCheckBox(checked=True)
+    mod.exclude_assemblies_check = _FakeCheckBox(checked=False)
+    mod.department_split_check = _FakeCheckBox(checked=False)
+    mod.generate_report_btn = _FakeButton()
+    mod.report_status_label = _FakeLabel()
+    mod._selected_customers = ['Acme']
+    mod._selected_employees = []
+    mod.report_table = QTableWidget()
+
+    # Simulate a previous successful, non-customer-facing run already
+    # sitting in report_table/_last_* before this new attempt.
+    mod._last_report_type = 'Job Report'
+    mod._last_filters = {}
+    mod._last_customer_facing = False
+    mod._last_department_split = False
+    mod.report_table.setColumnCount(len(report_def.headers))
+    mod.report_table.insertRow(0)
+
+    mod.generate_report()
+
+    # Still the OLD values -- generate_report() must not have touched them.
+    assert mod._last_customer_facing is False
+    assert mod._last_filters == {}
+    assert mod.report_table.rowCount() == 1
+
+    captured['worker'].error.emit("boom")
+
+    # Still untouched after a failure -- the previous coherent pairing
+    # survives intact, and generate_report_btn is usable again.
+    assert mod._last_customer_facing is False
+    assert mod._last_filters == {}
+    assert mod.report_table.rowCount() == 1

@@ -973,10 +973,36 @@ class SearchIndex:
                     results[job_number] = {'customer': display_customer, 'path': row['path']}
         return results
 
+    @staticmethod
+    def _pick_unambiguous_blueprint_row(rows: list):
+        """Given every bp_files row matching one drawing's LIKE query
+        (already ORDER BY mtime DESC), return the most recent one -- unless
+        two or more of them belong to DIFFERENT customers, in which case
+        return None rather than guess.
+
+        A drawing-number substring is free-form (see find_blueprint_pdf()'s
+        own docstring) and matched with no customer scoping at all, so two
+        unrelated customers' blueprint folders can coincidentally both
+        contain a file matching the same substring (confirmed finding,
+        CodeRabbit review on PR #357: "Acme and Beta both have DWG-A.pdf"
+        picked whichever had the later mtime, regardless of which
+        customer's Job Report row was actually asking). Multiple matches
+        under the SAME customer (e.g. "DWG-A rev1.pdf"/"DWG-A rev2.pdf")
+        still resolve fine via most-recent-mtime; only a genuine
+        between-customer coincidence now refuses to link rather than risk
+        opening a different customer's file.
+        """
+        if not rows:
+            return None
+        if len({row['customer'] for row in rows}) > 1:
+            return None
+        return rows[0]
+
     def find_blueprint_pdf(self, drawing: str) -> Optional[Dict]:
         """Return the most recently indexed blueprint PDF whose filename
         contains `drawing` as a case-insensitive substring, or None if
-        there's confirmed no match.
+        there's confirmed no match (including an ambiguous between-customer
+        match -- see _pick_unambiguous_blueprint_row()).
 
         Same "drawing number somewhere in the filename" convention
         modules/job/module.py's own pre-existing-drawing matcher already
@@ -999,12 +1025,13 @@ class SearchIndex:
         escaped = _escape_like(drawing)
         like = f'%{escaped}%'
         with closing(self._connect(timeout=5.0)) as conn:
-            row = conn.execute(
+            rows = conn.execute(
                 "SELECT * FROM bp_files WHERE filename LIKE ? ESCAPE '\\' COLLATE NOCASE"
                 " AND filename LIKE '%.pdf' ESCAPE '\\' COLLATE NOCASE"
-                " ORDER BY mtime DESC LIMIT 1",
+                " ORDER BY mtime DESC",
                 (like,),
-            ).fetchone()
+            ).fetchall()
+        row = self._pick_unambiguous_blueprint_row(rows)
         if row is None:
             return None
         return {'path': os.path.join(row['dir_path'], row['filename'])}
@@ -1014,7 +1041,8 @@ class SearchIndex:
         numbers at once without opening a separate connection per row, same
         reasoning as find_jobs_by_numbers(). Returns a dict keyed by drawing
         (as given -- case preserved) to {'path'} for every drawing a PDF was
-        found for; a drawing with no match is simply absent.
+        found for; a drawing with no match (including an ambiguous
+        between-customer match) is simply absent.
         """
         unique = sorted({d for d in drawings if d})
         if not unique:
@@ -1024,12 +1052,13 @@ class SearchIndex:
             for drawing in unique:
                 escaped = _escape_like(drawing)
                 like = f'%{escaped}%'
-                row = conn.execute(
+                rows = conn.execute(
                     "SELECT * FROM bp_files WHERE filename LIKE ? ESCAPE '\\' COLLATE NOCASE"
                     " AND filename LIKE '%.pdf' ESCAPE '\\' COLLATE NOCASE"
-                    " ORDER BY mtime DESC LIMIT 1",
+                    " ORDER BY mtime DESC",
                     (like,),
-                ).fetchone()
+                ).fetchall()
+                row = self._pick_unambiguous_blueprint_row(rows)
                 if row is not None:
                     results[drawing] = {'path': os.path.join(row['dir_path'], row['filename'])}
         return results

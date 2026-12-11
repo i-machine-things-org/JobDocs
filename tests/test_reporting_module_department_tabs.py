@@ -262,9 +262,9 @@ def test_job_link_map_leaves_unresolved_cell_plain():
 
 
 def test_job_and_drawing_links_both_apply_independently_in_the_same_row():
-    # Regression guard for the column-index refactor that generalized a
-    # single hardcoded job_col_idx into a list of (col_idx, link_map) pairs
-    # -- each column must get ONLY its own map's styling, never the other's.
+    # Regression guard: job_link_map (value-keyed) and drawing_links
+    # (row-indexed) are applied via separate mechanisms -- each column must
+    # get ONLY its own source's styling, never the other's.
     report_def = _report_def(
         columns=('job', 'drawing', 'description'), headers=['Job', 'Drawing', 'Description'],
         job_number_column='job', drawing_column='drawing',
@@ -275,7 +275,7 @@ def test_job_and_drawing_links_both_apply_independently_in_the_same_row():
         ws, title_block=[['Title'], []], headers=report_def.headers,
         data_rows=[['30309', 'DWG-A', 'Bracket']], report_def=report_def,
         job_link_map={'30309': 'file:///C:/Jobs/30309'},
-        drawing_link_map={'DWG-A': 'file:///C:/Blueprints/DWG-A.pdf'},
+        drawing_links=['file:///C:/Blueprints/DWG-A.pdf'],
     )
     job_cell, drawing_cell, desc_cell = list(ws.iter_rows())[-1]
     assert job_cell.hyperlink.target == 'file:///C:/Jobs/30309'
