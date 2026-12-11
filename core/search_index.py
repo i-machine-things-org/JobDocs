@@ -998,7 +998,7 @@ class SearchIndex:
             return None
         return rows[0]
 
-    def find_blueprint_pdf(self, drawing: str) -> Optional[Dict]:
+    def find_blueprint_pdf(self, drawing: str, customer: str = '') -> Optional[Dict]:
         """Return the most recently indexed blueprint PDF whose filename
         contains `drawing` as a case-insensitive substring, or None if
         there's confirmed no match (including an ambiguous between-customer
@@ -1016,51 +1016,71 @@ class SearchIndex:
         actual file path -- filename isn't part of search_bp()'s own return
         shape, only dir_path.
 
-        Raises sqlite3.Error on query failure so callers can distinguish a
-        failed lookup from a confirmed no-match, same contract as
-        find_job_by_number().
+        customer, when given, scopes the query itself to that customer's own
+        indexed blueprints (CodeRabbit follow-up, PR #357, discussion_r4894150639):
+        _pick_unambiguous_blueprint_row() only refuses a match when the
+        candidate rows span MORE than one distinct customer -- it has no way
+        to know the match belongs to the WRONG single customer when only one
+        customer's blueprints happen to match the substring at all (e.g.
+        Acme's own PDF isn't indexed yet/exists only in its job folder, but
+        Beta's happens to match the same drawing substring -- there's only
+        one customer among the rows, so the ambiguity check never triggers,
+        and Beta's PDF gets silently attributed to Acme's row). Scoping the
+        WHERE clause to the caller's own customer closes that gap directly,
+        rather than trying to detect it after the fact. Root (standard vs.
+        ITAR) is deliberately NOT scoped here -- the caller (Job Report) has
+        no ITAR flag on its own rows to pass down; see the caller's own
+        docstring.
         """
         if not drawing:
             return None
         escaped = _escape_like(drawing)
         like = f'%{escaped}%'
+        query = ("SELECT * FROM bp_files WHERE filename LIKE ? ESCAPE '\\' COLLATE NOCASE"
+                  " AND filename LIKE '%.pdf' ESCAPE '\\' COLLATE NOCASE")
+        params: list = [like]
+        if customer:
+            query += " AND customer = ? COLLATE NOCASE"
+            params.append(customer)
+        query += " ORDER BY mtime DESC"
         with closing(self._connect(timeout=5.0)) as conn:
-            rows = conn.execute(
-                "SELECT * FROM bp_files WHERE filename LIKE ? ESCAPE '\\' COLLATE NOCASE"
-                " AND filename LIKE '%.pdf' ESCAPE '\\' COLLATE NOCASE"
-                " ORDER BY mtime DESC",
-                (like,),
-            ).fetchall()
+            rows = conn.execute(query, params).fetchall()
         row = self._pick_unambiguous_blueprint_row(rows)
         if row is None:
             return None
         return {'path': os.path.join(row['dir_path'], row['filename'])}
 
-    def find_blueprint_pdfs(self, drawings: List[str]) -> Dict[str, Dict]:
-        """Batched form of find_blueprint_pdf() for resolving many drawing
-        numbers at once without opening a separate connection per row, same
-        reasoning as find_jobs_by_numbers(). Returns a dict keyed by drawing
-        (as given -- case preserved) to {'path'} for every drawing a PDF was
-        found for; a drawing with no match (including an ambiguous
+    def find_blueprint_pdfs(self, terms: List[Tuple[str, str]]) -> Dict[Tuple[str, str], Dict]:
+        """Batched form of find_blueprint_pdf() for resolving many
+        (customer, drawing) pairs at once without opening a separate
+        connection per row, same reasoning as find_jobs_by_numbers(). Each
+        pair is scoped to its own customer independently -- same reasoning
+        as find_blueprint_pdf()'s own customer parameter. Pass '' for
+        customer to look up unscoped (matches the old behavior for that
+        pair only). Returns a dict keyed by the exact (customer, drawing)
+        pair given (case preserved) to {'path'} for every pair a PDF was
+        found for; a pair with no match (including an ambiguous
         between-customer match) is simply absent.
         """
-        unique = sorted({d for d in drawings if d})
+        unique = sorted({(c or '', d) for c, d in terms if d})
         if not unique:
             return {}
-        results: Dict[str, Dict] = {}
+        results: Dict[Tuple[str, str], Dict] = {}
         with closing(self._connect(timeout=5.0)) as conn:
-            for drawing in unique:
+            for customer, drawing in unique:
                 escaped = _escape_like(drawing)
                 like = f'%{escaped}%'
-                rows = conn.execute(
-                    "SELECT * FROM bp_files WHERE filename LIKE ? ESCAPE '\\' COLLATE NOCASE"
-                    " AND filename LIKE '%.pdf' ESCAPE '\\' COLLATE NOCASE"
-                    " ORDER BY mtime DESC",
-                    (like,),
-                ).fetchall()
+                query = ("SELECT * FROM bp_files WHERE filename LIKE ? ESCAPE '\\' COLLATE NOCASE"
+                          " AND filename LIKE '%.pdf' ESCAPE '\\' COLLATE NOCASE")
+                params: list = [like]
+                if customer:
+                    query += " AND customer = ? COLLATE NOCASE"
+                    params.append(customer)
+                query += " ORDER BY mtime DESC"
+                rows = conn.execute(query, params).fetchall()
                 row = self._pick_unambiguous_blueprint_row(rows)
                 if row is not None:
-                    results[drawing] = {'path': os.path.join(row['dir_path'], row['filename'])}
+                    results[(customer, drawing)] = {'path': os.path.join(row['dir_path'], row['filename'])}
         return results
 
     def search_jobs(

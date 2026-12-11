@@ -145,22 +145,56 @@ class TestFindBlueprintPdf:
         with pytest.raises(sqlite3.Error):
             index.find_blueprint_pdf('DWG-A')
 
+    def test_customer_param_scopes_the_match(self, tmp_path):
+        """Regression guard (CodeRabbit follow-up, PR #357,
+        discussion_r4894150639): the between-customer ambiguity check in
+        _pick_unambiguous_blueprint_row() only fires when MULTIPLE
+        customers' rows match -- it can't catch a match belonging to the
+        wrong SINGLE customer when that's the only customer indexed for
+        this drawing substring at all. The customer param scopes the query
+        itself instead of relying on after-the-fact ambiguity detection.
+        """
+        index = _make_index(tmp_path)
+        _insert_bp_file(index, customer='Beta', filename='DWG-SHARED.pdf', dir_path='C:/Blueprints/Beta')
+        assert index.find_blueprint_pdf('DWG-SHARED', customer='Acme') is None
+        match = index.find_blueprint_pdf('DWG-SHARED', customer='Beta')
+        assert match == {'path': os.path.join('C:/Blueprints/Beta', 'DWG-SHARED.pdf')}
+
 
 class TestFindBlueprintPdfs:
     def test_batched_lookup_matches_individual_results(self, tmp_path):
         index = _make_index(tmp_path)
-        _insert_bp_file(index, filename='DWG-A.pdf', dir_path='C:/Blueprints/Acme')
-        _insert_bp_file(index, filename='DWG-B.pdf', dir_path='C:/Blueprints/Acme')
-        found = index.find_blueprint_pdfs(['DWG-A', 'DWG-B', 'DWG-NOPE'])
+        _insert_bp_file(index, customer='Acme', filename='DWG-A.pdf', dir_path='C:/Blueprints/Acme')
+        _insert_bp_file(index, customer='Acme', filename='DWG-B.pdf', dir_path='C:/Blueprints/Acme')
+        found = index.find_blueprint_pdfs([('Acme', 'DWG-A'), ('Acme', 'DWG-B'), ('Acme', 'DWG-NOPE')])
         assert found == {
-            'DWG-A': {'path': os.path.join('C:/Blueprints/Acme', 'DWG-A.pdf')},
-            'DWG-B': {'path': os.path.join('C:/Blueprints/Acme', 'DWG-B.pdf')},
+            ('Acme', 'DWG-A'): {'path': os.path.join('C:/Blueprints/Acme', 'DWG-A.pdf')},
+            ('Acme', 'DWG-B'): {'path': os.path.join('C:/Blueprints/Acme', 'DWG-B.pdf')},
         }
 
     def test_empty_or_blank_input_returns_empty(self, tmp_path):
         index = _make_index(tmp_path)
         assert index.find_blueprint_pdfs([]) == {}
-        assert index.find_blueprint_pdfs(['', None]) == {}
+        assert index.find_blueprint_pdfs([('Acme', ''), ('Acme', None)]) == {}
+
+    def test_scopes_each_pair_to_its_own_customer(self, tmp_path):
+        """Regression guard (CodeRabbit follow-up, PR #357,
+        discussion_r4894150639): a drawing substring matching only ONE
+        customer's indexed PDF must not be handed to a DIFFERENT customer's
+        row just because the between-customer ambiguity check never
+        triggers when only one customer's rows match at all.
+        """
+        index = _make_index(tmp_path)
+        _insert_bp_file(index, customer='Beta', filename='DWG-SHARED.pdf', dir_path='C:/Blueprints/Beta')
+        found = index.find_blueprint_pdfs([('Acme', 'DWG-SHARED'), ('Beta', 'DWG-SHARED')])
+        assert ('Acme', 'DWG-SHARED') not in found
+        assert found[('Beta', 'DWG-SHARED')] == {'path': os.path.join('C:/Blueprints/Beta', 'DWG-SHARED.pdf')}
+
+    def test_blank_customer_falls_back_to_unscoped_lookup(self, tmp_path):
+        index = _make_index(tmp_path)
+        _insert_bp_file(index, customer='Acme', filename='DWG-A.pdf', dir_path='C:/Blueprints/Acme')
+        found = index.find_blueprint_pdfs([('', 'DWG-A')])
+        assert found[('', 'DWG-A')] == {'path': os.path.join('C:/Blueprints/Acme', 'DWG-A.pdf')}
 
 
 class TestIsPopulated:

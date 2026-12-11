@@ -230,6 +230,62 @@ def test_empty_index_returns_no_links(tmp_path):
     assert result == [None]
 
 
+def test_customer_scoping_resolves_both_rows_a_cross_customer_refusal_cannot(tmp_path):
+    """Regression guard (CodeRabbit follow-up, PR #357, discussion_r4894150639):
+    passing each row's own customer scopes the lookup instead of relying on
+    find_blueprint_pdfs()'s after-the-fact ambiguity check -- the exact
+    same two-customer setup that test_cross_customer_match_is_refused
+    refuses (unscoped) resolves correctly here once each row's customer is
+    known.
+    """
+    cf_root = tmp_path / 'customer_files'
+    bp_root = tmp_path / 'blueprints'
+    acme_dir = bp_root / 'Acme'
+    acme_dir.mkdir(parents=True)
+    (acme_dir / 'DWG-A.pdf').write_bytes(b'%PDF-1.4 acme copy')
+    beta_dir = bp_root / 'Beta'
+    beta_dir.mkdir(parents=True)
+    (beta_dir / 'DWG-A.pdf').write_bytes(b'%PDF-1.4 beta copy')
+
+    ctx = _make_app_context(tmp_path, cf_root, bp_root)
+    _insert_bp_file(ctx.get_search_index(), filename='DWG-A.pdf', dir_path=str(acme_dir), customer='Acme')
+    _insert_bp_file(ctx.get_search_index(), filename='DWG-A.pdf', dir_path=str(beta_dir), customer='Beta')
+
+    mod = _make_module(ctx)
+    result = mod._resolve_drawing_links(['10001', '10002'], ['DWG-A', 'DWG-A'], ['Acme', 'Beta'])
+
+    assert result == [(acme_dir / 'DWG-A.pdf').as_uri(), (beta_dir / 'DWG-A.pdf').as_uri()]
+
+
+def test_customer_scoping_prevents_wrong_customer_link_when_only_one_is_indexed(tmp_path):
+    """Regression guard (CodeRabbit follow-up, PR #357, discussion_r4894150639):
+    the specific gap the between-customer refusal above can't catch -- when
+    ONLY Beta's PDF is indexed (Acme's own PDF exists only in its job
+    folder, not indexed at all), find_blueprint_pdfs()'s ambiguity check
+    never fires (only one customer's rows match at all), so without
+    customer scoping Beta's indexed PDF would be silently handed to Acme's
+    row. With scoping, Acme's row correctly misses the index lookup and
+    falls through to its own job-folder PDF instead.
+    """
+    cf_root = tmp_path / 'customer_files'
+    bp_root = tmp_path / 'blueprints'
+    beta_dir = bp_root / 'Beta'
+    beta_dir.mkdir(parents=True)
+    (beta_dir / 'DWG-SHARED.pdf').write_bytes(b'%PDF-1.4 beta copy')
+    acme_job_dir = cf_root / 'Acme' / '10001_PartA'
+    acme_job_dir.mkdir(parents=True)
+    (acme_job_dir / 'DWG-SHARED.pdf').write_bytes(b'%PDF-1.4 acme job-folder copy')
+
+    ctx = _make_app_context(tmp_path, cf_root, bp_root)
+    _insert_bp_file(ctx.get_search_index(), filename='DWG-SHARED.pdf', dir_path=str(beta_dir), customer='Beta')
+    ctx.get_search_index().add_job('', 'Acme', '10001', 'PartA', [], str(acme_job_dir))
+
+    mod = _make_module(ctx)
+    result = mod._resolve_drawing_links(['10001'], ['DWG-SHARED'], ['Acme'])
+
+    assert result == [(acme_job_dir / 'DWG-SHARED.pdf').as_uri()]
+
+
 def test_cross_customer_match_is_refused(tmp_path):
     """SearchIndex.find_blueprint_pdfs() refuses an ambiguous match across
     two different customers' blueprint folders -- confirm that refusal

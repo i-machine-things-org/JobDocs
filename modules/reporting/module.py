@@ -1613,9 +1613,16 @@ class ReportingModule(BaseModule):
                 and report_def.job_number_column in report_def.columns):
             drawing_col_idx = report_def.columns.index(report_def.drawing_column)
             job_col_idx = report_def.columns.index(report_def.job_number_column)
+            # 'customer' scopes the blueprints-index lookup to each row's own
+            # customer (CodeRabbit follow-up, PR #357, discussion_r4894150639)
+            # -- None (not a missing/empty column) when the report type has
+            # no customer column at all, so _resolve_drawing_links() falls
+            # back to its old unscoped behavior rather than erroring.
+            customer_col_idx = report_def.columns.index('customer') if 'customer' in report_def.columns else None
             drawing_links = self._resolve_drawing_links(
                 [row[job_col_idx] for row in data_rows],
                 [row[drawing_col_idx] for row in data_rows],
+                [row[customer_col_idx] for row in data_rows] if customer_col_idx is not None else None,
             )
 
         wb = Workbook()
@@ -1698,10 +1705,27 @@ class ReportingModule(BaseModule):
                 continue
         return job_link_map
 
-    def _resolve_drawing_links(self, job_numbers: List[str], drawings: List[str]) -> List[Optional[str]]:
+    def _resolve_drawing_links(
+        self, job_numbers: List[str], drawings: List[str], customers: Optional[List[str]] = None,
+    ) -> List[Optional[str]]:
         """One file:// URI (or None) per row, parallel to job_numbers/
         drawings, for _write_xlsx_report_sheet() to turn into a clickable
         hyperlink on that exact row's Drawing cell.
+
+        customers (parallel to job_numbers/drawings, one per row) scopes
+        each row's blueprints-index lookup to its own customer (CodeRabbit
+        follow-up, PR #357, discussion_r4894150639): without it, a drawing
+        substring matching only ONE customer's indexed PDF is accepted even
+        when that customer isn't the row's own -- SearchIndex.
+        find_blueprint_pdf()'s between-customer ambiguity check only fires
+        when MULTIPLE customers' rows match, so a single wrong-customer
+        match slips through silently. Pass None (or omit) when the calling
+        report type has no customer column of its own -- falls back to the
+        old unscoped lookup for every row rather than crash. Root (standard
+        vs. ITAR) is NOT scoped -- Job Report's own rows (the only caller
+        today) carry no ITAR flag to scope by; see SearchIndex.
+        find_blueprint_pdf()'s own docstring for why that's deliberately
+        left for a future change rather than guessed at here.
 
         Row-indexed, not value-keyed like _resolve_job_links()'s dict --
         CodeRabbit finding on PR #357: two DIFFERENT jobs can show the same
@@ -1742,18 +1766,21 @@ class ReportingModule(BaseModule):
             return results
 
         terms = [(d or '').strip() for d in drawings]
-        unique_terms = {t for t in terms if t}
-        if not unique_terms:
+        customer_values = (
+            [(c or '').strip() for c in customers] if customers is not None else [''] * row_count
+        )
+        unique_pairs = {(customer_values[i], terms[i]) for i in range(row_count) if terms[i]}
+        if not unique_pairs:
             return results
 
         try:
-            found = search_index.find_blueprint_pdfs(list(unique_terms))
+            found = search_index.find_blueprint_pdfs(list(unique_pairs))
         except sqlite3.Error as exc:
             self.log_message(f"Reporting: drawing link lookup failed ({type(exc).__name__})")
             found = {}
 
-        def _indexed_path(term: str) -> Optional[str]:
-            match = found.get(term)
+        def _indexed_path(i: int) -> Optional[str]:
+            match = found.get((customer_values[i], terms[i]))
             if match and os.path.isfile(match['path']):
                 return match['path']
             return None
@@ -1766,7 +1793,7 @@ class ReportingModule(BaseModule):
         job_bases: Dict[int, str] = {}
         for i in range(row_count):
             term = terms[i]
-            if not term or _indexed_path(term) is not None:
+            if not term or _indexed_path(i) is not None:
                 continue
             match = _JOB_NUMBER_PREFIX_RE.match(job_numbers[i] or '') if i < len(job_numbers) else None
             if match:
@@ -1801,7 +1828,7 @@ class ReportingModule(BaseModule):
         for i in range(row_count):
             if results[i] is not None:
                 continue
-            path = _indexed_path(terms[i]) if terms[i] else None
+            path = _indexed_path(i) if terms[i] else None
             if path is None:
                 continue
             try:
