@@ -197,12 +197,14 @@ it, propose the version number, and wait for sign-off before acting.
 When a pull request is open or being prepared:
 
 - Always open PRs via `gh pr create --base staging` — never merge directly to `master` or `staging` without a PR.
+- **Every PR needs at least one screenshot in its description**, showing the change actually working — the running app for a UI change, the opened export file for a report/export change, the relevant command output for something with no visual surface (e.g. a schema dump, a migration). A PR with no visual/runnable evidence attached is incomplete, not just unreviewed — do not open one without it.
 - After any review is submitted (CodeRabbit **or human**), read all comments before making any further changes.
 - For each finding, regardless of source:
   1. If it matches an existing `.claude/CODING_NOTES.md` entry — fix it immediately and reference the note's topic in the commit message.
   2. If it is a new pattern — fix it, then add or amend a note under the relevant topic in `.claude/CODING_NOTES.md` before committing, following that file's style rule (clear, ≤300 characters, grouped by topic).
 - Do not dismiss or ignore nitpicks — log them to `.claude/CODING_NOTES.md` even if not immediately actionable.
-- Only merge a PR after all blocking comments are resolved and documentation has been updated.
+- **Every individual reviewer comment needs its own explicit reply on the PR thread** — CodeRabbit or human, blocking or nitpick. State directly on that comment what changed, or why it wasn't changed, before moving to the next one. A silent fix with no reply back to the comment that prompted it does not count as addressed.
+- Only merge a PR after all blocking comments are resolved and replied to, and documentation has been updated.
 
 ## Rule 6: Management Review (Human Sign-Off)
 
