@@ -313,6 +313,20 @@ Configure database connection in Settings &gt; Advanced Settings &gt; Experiment
           </property>
          </widget>
         </item>
+        <item row="4" column="0" colspan="4">
+         <!-- Export-only option, like department_split_check above: requires
+              exactly one Customer selected (enforced in
+              ReportingModule.generate_report, not here) since a file meant
+              to be handed to one customer can't mix in other customers'
+              rows or identifying columns. See ReportDefinition.
+              customer_facing_hidden_columns for which columns a given
+              report type drops. -->
+         <widget class="QCheckBox" name="customer_facing_check">
+          <property name="text">
+           <string>Customer-Facing Export (requires exactly one Customer selected)</string>
+          </property>
+         </widget>
+        </item>
        </layout>
       </item>
       <item>
