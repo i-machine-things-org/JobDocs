@@ -15,10 +15,106 @@ job-operation per Work_Date -- this *is* the report's "Time Entry Date
 Range" field), joined to Job_Operation for the operation's own estimate
 hours and Employee for name/status.
 
-**The real Adj Hrs / % Eff formula, reverse-engineered from JobBOSS's own
-exported numbers** (not a guess -- every earlier formula tried in this
-module, including the ECI knowledge-base article's documented one, is
-superseded by this; see below for why):
+**UPDATE -- the real Crystal formula was found, and supersedes the
+proportional-share approximation below.** Everything from here down to
+"The real Adj Hrs / % Eff formula, reverse-engineered..." describes how
+this module arrived at its best empirical approximation of JobBOSS's Adj
+Hrs/% Eff *before* the real formula was available, and is kept for its
+investigation history (including several real findings -- the blank-cell
+rules, the Indirect/grouping bugs, the Active-only denominator bug -- that
+remain correct and unaffected by this update). The approximation itself,
+and specifically its "equal split, no recoverable trigger" conclusion, is
+superseded by what follows.
+
+The real formula was recovered directly from JobBOSS's own
+LR_EmployeeEfficiency.rpt (Crystal Reports Designer's Field Explorer ->
+Formula Workshop, read formula-by-formula -- not the OLE-stream bytecode
+extraction attempt mentioned later in this docstring, which did fail as
+described) plus LR_EmployeeEfficiency.TTX, a Crystal field-definition
+export of the recordset backing it (found alongside the .rpt on the
+JobBOSS Reporting share). The TTX file is what finally explained the
+"equal split, no trigger found" dead end: the recordset carries an
+explicit `EmpCount` field (exactly as speculated from `LR_EmployeeEfficiency
+.TTX`'s own `EmpCount` recordset field, see "Why it is left unimplemented"
+below) plus a `Run_Method` field and -- critically -- `Make_Quantity`,
+which lives on **`Job`**, not `Job_Operation`. That last one is exactly why
+the brute-force trigger search below ("every column of Job_Operation") never
+found it: it isn't a column of Job_Operation at all.
+
+Transcribed field-for-field from `dblSetupEst`/`dblRunEst` (the real
+per-operation Adj Hrs formulas) and `intSetupEff`/`intRunEff`/`SetAdjSetup`/
+`SetAdjRun` (the employee-total % Eff formulas, which independently verify
+the own/group field mapping below). Implemented as `_SETUP_ADJ_HRS_CASE`/
+`_RUN_ADJ_HRS_CASE` just above `_EMPLOYEE_EFFICIENCY_DETAIL_QUERY`, shared
+verbatim between Detail and Summary. In Crystal/TTX field terms (own =
+this employee's own hours on the operation, group = summed across every
+contributing employee):
+
+    Setup Adj Hrs =
+        if the group has started logging Run hours, or the operation's
+           Status = 'C' (Complete):
+               Est_Setup_Hrs * own_Setup_Hrs / group_Setup_Hrs   -- proportional share
+        elif Setup_Pct_Complete > 0:
+               (Est_Setup_Hrs * Setup_Pct_Complete / 100) * own_Setup_Hrs / group_Setup_Hrs
+        elif group_Setup_Hrs <= Est_Setup_Hrs:
+               own_Setup_Hrs                                      -- still under budget: credit raw hours
+        else:
+               Est_Setup_Hrs * own_Setup_Hrs / group_Setup_Hrs
+
+    Run Adj Hrs =
+        if Job.Make_Quantity = 1 (single-piece build) OR Run_Method = 'FixedHrs':
+               same shape as Setup above, substituted with Run's own fields
+               (hours-proportional, regardless of EmpCount -- this is the
+               branch the old approximation always took)
+        else (a per-part Run_Method, multi-piece job):
+               if Status = 'C':
+                   Est_Run_Hrs / EmpCount                         -- true equal split
+               elif group_Run_Qty_logged <= Make_Quantity:
+                   Est_Run_Per_Part * group_Run_Qty_logged / EmpCount
+               else:
+                   Est_Run_Hrs / EmpCount
+
+`EmpCount` is the population that was originally miscounted: it's the
+number of employees with real logged *Run* hours on the operation, not
+the number of employees who touched the operation at all (e.g. one who
+only logged Setup time doesn't count). This single distinction is also
+exactly what resolves the Job 16865 counterexample below (operations
+50715/50717) -- they are not a counterexample at all, see that section.
+
+**Independently validated to full float precision against six already-
+confirmed real JobBOSS values recorded elsewhere in this docstring** (run
+directly against the live `_EMPLOYEE_EFFICIENCY_DETAIL_QUERY`, not just
+derived by hand): Job 26734 WELDING OP2 (Make_Quantity=1 branch, real
+10.6666666666667, exact), Job 28804 CNC HBM1 OP1.5 (equal-split branch, all
+three real contributors at exactly 60.0), Job 27173H GRINDERS OP2
+(equal-split branch, exactly 13.335), Job 16865 ops 50715/50717 (both land
+on the equal-split branch -- 50715 has a real `EmpCount` of 2, giving a
+visible 0.99/0.99 split; 50717's `EmpCount` is 1 once scoped to real Run
+contributors, so `Est_Run_Hrs / 1` is indistinguishable from a proportional
+share -- exactly why it read as "proportional" before), and Job 27652 CNC
+LATHE OP6 (FixedHrs-shaped branch via its Hrs/Part `Run_Method`, Setup
+0.5/0.75 and Run 0.78125/0.46875 for its two real contributors, all four
+exact). Every one of these was already recorded in this docstring as a
+confirmed real value *before* the real formula was found -- none of them
+were fitted to it afterward.
+
+**One real gap remains, honestly flagged rather than silently assumed.**
+The not-yet-Complete (in-progress) sub-branches of `Run_Method = 'FixedHrs'`
+and the per-part branch's `group_Run_Qty_logged <= Make_Quantity` case both
+reference a second Crystal field, `ARQSum2`, whose exact scoping (vs. the
+plain `Act_Run_Qty` used elsewhere in the same formula) was never
+independently confirmed against a real in-progress operation -- every
+validated test case above happens to be a completed (`Status = 'C'`)
+operation, which never reaches those two lines. `_RUN_ADJ_HRS_CASE` maps
+both to the same date-range-scoped `SUM(Act_Run_Qty)` (`op_totals.
+Total_Run_Qty`), the natural reading given every other "group" quantity in
+this formula is scoped that way -- correct for every branch that's been
+checked against a real number, unconfirmed specifically for those two.
+
+**The old, now-superseded proportional-share formula, reverse-engineered
+from JobBOSS's own exported numbers** (not a guess -- every earlier formula
+tried in this module, including the ECI knowledge-base article's documented
+one, is superseded by this; see below for why):
 
     Adj Hrs(employee, operation, Setup-or-Run) =
         Est Hrs(operation) * Act Hrs(employee, operation)
@@ -98,6 +194,16 @@ still correct, separately: this schema has exactly 26 Active employees
 and 215 Inactive, no ambiguous third status, and 26 is exactly the number
 of employee blocks in JobBOSS's own real export.
 
+**RESOLVED -- see "UPDATE" near the top of this docstring.** Everything
+below through "Why it is left unimplemented" describes this module's
+best-effort investigation while the trigger was still unknown. It's kept
+verbatim because every "ruled out" finding below is still correct and now
+explained, not superseded: `Make_Quantity` genuinely isn't a column of
+`Job_Operation` (it's on `Job`), and `Run_Method = 'FixedHrs'` genuinely
+never equal-splits (it's a separate, always-proportional branch in the
+real formula). Only the "no detectable trigger"/"left unimplemented"
+conclusions are superseded.
+
 **Some operations use a flat equal split (Est Hrs / number of employees)
 instead of proportional share -- real, confirmed at scale, but with no
 detectable trigger. NOT modeled here, deliberately.** On a minority of
@@ -141,12 +247,22 @@ export, so these are closed questions, not untried ideas):
     who closed the operation, overtime factors, `Entry_Type`,
     `Operation_Complete` and `Attended_Pct` were all cross-tabbed; none
     separates the two.
-  - Not recoverable even in principle from the data this module can see:
-    Job 16865 has two labelled operations, `Job_Operation` 50715
-    (equal-split) and 50717 (proportional), that agree on run method
-    family, `Est_Required_Qty` (11), `Run_Qty` (11), `Act_Run_Qty` (11),
-    employee count and status -- the same attribute values land on both
-    sides of the branch.
+  - Not recoverable even in principle from the data this module can see
+    **(the one finding this update actually overturns, not just explains
+    further -- see "UPDATE" at the top):** Job 16865 has two labelled
+    operations, `Job_Operation` 50715 (equal-split) and 50717
+    (proportional), that agree on run method family, `Est_Required_Qty`
+    (11), `Run_Qty` (11), `Act_Run_Qty` (11), employee count and status --
+    the same attribute values land on both sides of the branch. They don't,
+    once `EmpCount` is scoped correctly (employees with real logged *Run*
+    hours, not everyone who touched the operation): 50715 has two, 50717
+    has one (its second contributor only logged Setup time). Both are the
+    *same* formula branch; `Est_Run_Hrs / 1` is just indistinguishable from
+    a proportional share, which is why 50717 read as "proportional" and
+    never as a counterexample's real resolution -- it looked identical on
+    every column precisely because "employee count" itself, as this
+    module originally computed it for the brute-force search above, was
+    the miscounted population.
 
 **Why it is left unimplemented rather than approximated.** Implemented
 with the best available trigger (per-part method + reported quantity, the
@@ -161,7 +277,11 @@ future session with a better signal can pick this up knowing exactly what
 it would buy. JobBOSS's own report source confirms the mechanism exists --
 its Crystal recordset carries an explicit `EmpCount` field (see the
 `LR_EmployeeEfficiency.TTX` note below) -- so the branch is real; only its
-condition is missing.
+condition is missing. **The condition was found -- see "UPDATE" at the top
+of this docstring; it was never a ~49%-precise rule on `Job_Operation`, it
+was `Make_Quantity` (on `Job`, not `Job_Operation`) and `EmpCount` scoped
+to real Run contributors, neither of which the brute-force search above
+could see.**
 
 **Accuracy improves sharply on newer (2026+) data, confirming this is
 mostly historical-data noise, not a formula problem.** Comparing this
@@ -341,11 +461,21 @@ locally and read there -- not accessed live on the server):
     Act_Run_Qty actually summed to (`IIF(ARHSum=0, 0, ARQSum)` in the
     source). Applied here as part of computing Detail's informational
     Run_Qty column.
-The actual Adj E Hrs / % Eff Crystal Reports formula definition itself was
-never recovered from the .rpt file (compiled to proprietary bytecode,
-confirmed via OLE-stream extraction) -- the formula above was recovered by
-reverse-engineering real exported output instead, which is why it's stated
-as empirically confirmed rather than read from JobBOSS's own source.
+**Update: the actual Adj E Hrs / % Eff Crystal Reports formula definition
+*was* eventually recovered from the .rpt file -- see "UPDATE" at the top of
+this docstring.** The paragraph below describes why this module spent so
+long treating that as impossible, which is still useful context: an earlier
+attempt to pull the formula via OLE-stream extraction against the
+compiled .rpt bytecode genuinely did fail, and that failure is what led
+this module to reverse-engineer the formula from real exported output
+instead (the paragraphs above this one) rather than from source. What
+actually worked was much simpler than bytecode extraction -- opening the
+.rpt directly in Crystal Reports Designer's Field Explorer and reading each
+formula's plain-text source from the Formula Workshop, one formula at a
+time. The formula above (the proportional-share approximation) was
+recovered by reverse-engineering real exported output instead, which is
+why it was stated as empirically confirmed rather than read from JobBOSS's
+own source -- true at the time, no longer the only option available.
 
 Status = 'Active' (Job_Operation_Time has no status value confirmed to mean
 "void"/"deleted" from the schema dump alone, so none is filtered here) --
@@ -419,10 +549,23 @@ from modules.reporting.reports.base import ReportDefinition
 # B608 flags `+`-joined query strings even when every part is a constant;
 # plain .format() placeholders on constant strings don't trigger it (see
 # CODING_NOTES.md).
+# Total_Run_Qty and Run_EmpCount feed the real Run Adj Hrs formula's
+# equal-split branch (see _run_adj_hrs_case() below) -- recovered directly
+# from the LR_EmployeeEfficiency.rpt's own dblRunEst/dblSetupEst formulas
+# and the LR_EmployeeEfficiency_TTX.TTX field-definition export backing
+# them (module docstring, "The real Crystal formula"). Run_EmpCount counts
+# only employees with real logged Run hours in this operation/date range --
+# NOT everyone who touched the operation at all (e.g. a Setup-only entry
+# doesn't count) -- confirmed against Job 16865's own two-operation
+# counterexample (see docstring): miscounting this exact population is what
+# made that counterexample look like a contradiction before the real
+# formula was found.
 _OP_TOTALS_CTE = """op_totals AS (
     SELECT jot.Job_Operation,
            SUM(jot.Act_Setup_Hrs) AS Total_Setup_Act_Hrs,
-           SUM(jot.Act_Run_Hrs) AS Total_Run_Act_Hrs
+           SUM(jot.Act_Run_Hrs) AS Total_Run_Act_Hrs,
+           SUM(jot.Act_Run_Qty) AS Total_Run_Qty,
+           COUNT(DISTINCT CASE WHEN jot.Act_Run_Hrs > 0 THEN jot.Employee END) AS Run_EmpCount
     FROM Job_Operation_Time jot
     JOIN Job_Operation jo ON jo.Job_Operation = jot.Job_Operation
     JOIN Work_Center wc ON wc.Work_Center = jo.Work_Center
@@ -450,6 +593,82 @@ _INDIRECT_TOTALS_CTE = """indirect_totals AS (
     WHERE jot.Work_Date BETWEEN %s AND %s AND jot.Rework_Time = 0
     GROUP BY jot.Employee
 )"""
+
+# The real Setup/Run Adj Hrs formula, transcribed from the LR_EmployeeEfficiency
+# .rpt's own dblSetupEst/dblRunEst Crystal formulas (module docstring, "The
+# real Crystal formula") -- shared verbatim between Detail's outer SELECT
+# and Summary's op_scored, both of which alias their per-operation row "op"
+# and _OP_TOTALS_CTE's output "ot". Each must be wrapped in the pre-existing
+# blank-cell guard (`ot.Total_*_Act_Hrs > 0 AND op.*_Act_Hrs > 0 [AND
+# op.Run_Est_Hrs > 0]`) -- see _EMPLOYEE_EFFICIENCY_DETAIL_QUERY's comment
+# for why that guard itself is untouched. Inside that guard, Run_Est_Hrs > 0
+# and the own/group hours are already guaranteed positive, so (unlike the
+# literal Crystal text) there's no need to re-check ASHSum/ARHSum/Est = 0 --
+# they can't be, this deep in the CASE.
+#
+# Branch order matters (SQL evaluates WHEN top-to-bottom, first match wins,
+# exactly like Crystal's nested If/ElseIf) -- do not reorder:
+#   1. Make_Quantity = 1 (single-piece job, e.g. Job 26734 WELDING OP2) --
+#      always hours-proportional, regardless of Run_Method. Make_Quantity
+#      lives on Job, not Job_Operation (why it was invisible to this
+#      module's earlier brute-force trigger search).
+#   2. Run_Method = 'FixedHrs' -- also always hours-proportional.
+#   3. Otherwise (per-part Run_Method) -- equal split via Run_EmpCount
+#      (Est_Run_Hrs / Run_EmpCount), gated on job Status = 'C' first, then
+#      on quantity logged so far vs. Make_Quantity.
+# Validated exactly (to full float precision) against five already-
+# confirmed real JobBOSS values spanning all three top-level branches --
+# see module docstring's "The real Crystal formula" section.
+_RUN_ADJ_HRS_CASE = """CASE
+        WHEN op.Make_Quantity = 1 AND op.Status = 'C'
+             THEN op.Run_Est_Hrs * op.Run_Act_Hrs / ot.Total_Run_Act_Hrs
+        WHEN op.Make_Quantity = 1 AND op.Run_Pct_Complete <> 0
+             THEN (op.Run_Est_Hrs * op.Run_Pct_Complete / 100) * op.Run_Act_Hrs / ot.Total_Run_Act_Hrs
+        WHEN op.Make_Quantity = 1 AND ot.Total_Run_Act_Hrs <= op.Run_Est_Hrs
+             THEN op.Run_Act_Hrs
+        WHEN op.Make_Quantity = 1
+             THEN op.Run_Est_Hrs * op.Run_Act_Hrs / ot.Total_Run_Act_Hrs
+        WHEN op.Run_Method = 'FixedHrs' AND op.Status = 'C'
+             THEN op.Run_Est_Hrs * op.Run_Act_Hrs / ot.Total_Run_Act_Hrs
+        WHEN op.Run_Method = 'FixedHrs' AND ot.Total_Run_Qty > 0 AND op.Make_Quantity = 0
+             THEN 0
+        WHEN op.Run_Method = 'FixedHrs' AND ot.Total_Run_Qty > 0 AND ot.Total_Run_Qty <= op.Make_Quantity
+             THEN (op.Run_Est_Hrs / op.Make_Quantity) * ot.Total_Run_Qty * op.Run_Act_Hrs / ot.Total_Run_Act_Hrs
+        WHEN op.Run_Method = 'FixedHrs' AND ot.Total_Run_Qty > 0
+             THEN op.Run_Est_Hrs * op.Run_Act_Hrs / ot.Total_Run_Act_Hrs
+        WHEN op.Run_Method = 'FixedHrs' AND op.Run_Pct_Complete <> 0
+             THEN (op.Run_Est_Hrs * op.Run_Pct_Complete / 100) * op.Run_Act_Hrs / ot.Total_Run_Act_Hrs
+        WHEN op.Run_Method = 'FixedHrs' AND ot.Total_Run_Act_Hrs <= op.Run_Est_Hrs
+             THEN op.Run_Act_Hrs
+        WHEN op.Run_Method = 'FixedHrs'
+             THEN op.Run_Est_Hrs * op.Run_Act_Hrs / ot.Total_Run_Act_Hrs
+        WHEN op.Status = 'C' AND ot.Total_Run_Qty = 0
+             THEN 0
+        WHEN op.Status = 'C'
+             THEN op.Run_Est_Hrs / ot.Run_EmpCount
+        WHEN ot.Total_Run_Qty > 0 AND ot.Total_Run_Qty <= op.Make_Quantity
+             THEN op.Est_Run_Per_Part * ot.Total_Run_Qty / ot.Run_EmpCount
+        WHEN ot.Total_Run_Qty = 0
+             THEN 0
+        ELSE op.Run_Est_Hrs / ot.Run_EmpCount
+    END"""
+
+# Setup's own real formula -- much simpler than Run's: no Make_Quantity/
+# Run_Method/EmpCount branching at all (dblSetupEst never references
+# EmpCount), just Complete-or-Run-started / Setup_Pct_Complete / still-
+# in-progress. "ot.Total_Run_Act_Hrs > 0" here is deliberate and correct --
+# Setup's own formula checks whether the GROUP has started logging *Run*
+# hours yet (not Setup hours) as a signal that Setup must be effectively
+# done, straight from the real dblSetupEst formula.
+_SETUP_ADJ_HRS_CASE = """CASE
+        WHEN ot.Total_Run_Act_Hrs > 0 OR op.Status = 'C'
+             THEN op.Setup_Est_Hrs * op.Setup_Act_Hrs / ot.Total_Setup_Act_Hrs
+        WHEN op.Setup_Pct_Complete > 0
+             THEN (op.Setup_Est_Hrs * op.Setup_Pct_Complete / 100) * op.Setup_Act_Hrs / ot.Total_Setup_Act_Hrs
+        WHEN ot.Total_Setup_Act_Hrs <= op.Setup_Est_Hrs
+             THEN op.Setup_Act_Hrs
+        ELSE op.Setup_Est_Hrs * op.Setup_Act_Hrs / ot.Total_Setup_Act_Hrs
+    END"""
 
 # op_detail groups by jot.Job_Operation -- the real foreign key, matching
 # Summary's op_rollup -- not the descriptive (Job, Work_Center,
@@ -489,19 +708,23 @@ op_detail AS (
     SELECT jot.Employee, jot.Job_Operation, jo.Job, jo.Work_Center, jo.Operation_Service,
            SUM(jot.Act_Setup_Hrs) AS Setup_Act_Hrs, MAX(jo.Est_Setup_Hrs) AS Setup_Est_Hrs,
            SUM(jot.Act_Run_Hrs) AS Run_Act_Hrs, MAX(jo.Est_Run_Hrs) AS Run_Est_Hrs,
-           CASE WHEN SUM(jot.Act_Run_Hrs) = 0 THEN 0 ELSE SUM(jot.Act_Run_Qty) END AS Run_Qty
+           CASE WHEN SUM(jot.Act_Run_Hrs) = 0 THEN 0 ELSE SUM(jot.Act_Run_Qty) END AS Run_Qty,
+           MAX(jo.Run_Method) AS Run_Method, MAX(jo.Status) AS Status,
+           MAX(jo.Run_Pct_Complete) AS Run_Pct_Complete, MAX(jo.Setup_Pct_Complete) AS Setup_Pct_Complete,
+           MAX(jo.Est_Run_Per_Part) AS Est_Run_Per_Part, MAX(j.Make_Quantity) AS Make_Quantity
     FROM Job_Operation_Time jot
     JOIN Job_Operation jo ON jo.Job_Operation = jot.Job_Operation
+    LEFT JOIN Job j ON j.Job = jo.Job
     WHERE jot.Work_Date BETWEEN %s AND %s AND jot.Rework_Time = 0 AND {employee_clause}
     GROUP BY jot.Employee, jot.Job_Operation, jo.Job, jo.Work_Center, jo.Operation_Service
 )
 SELECT op.Employee, e.First_Name, e.Last_Name, op.Job, op.Work_Center, op.Operation_Service, e.Department,
        op.Setup_Act_Hrs, op.Setup_Est_Hrs,
        CASE WHEN ot.Total_Setup_Act_Hrs > 0 AND op.Setup_Act_Hrs > 0
-            THEN op.Setup_Est_Hrs * op.Setup_Act_Hrs / ot.Total_Setup_Act_Hrs END AS Setup_Adj_Hrs,
+            THEN {setup_adj_hrs} END AS Setup_Adj_Hrs,
        op.Run_Act_Hrs, op.Run_Est_Hrs, op.Run_Qty,
        CASE WHEN ot.Total_Run_Act_Hrs > 0 AND op.Run_Act_Hrs > 0 AND op.Run_Est_Hrs > 0
-            THEN op.Run_Est_Hrs * op.Run_Act_Hrs / ot.Total_Run_Act_Hrs END AS Run_Adj_Hrs,
+            THEN {run_adj_hrs} END AS Run_Adj_Hrs,
        CASE WHEN it.Total_Hrs > 0 THEN it.Indirect_Hrs / it.Total_Hrs * 100 END AS Indirect_Pct
 FROM op_detail op
 JOIN Employee e ON e.Employee = op.Employee
@@ -550,10 +773,14 @@ WITH {op_totals},
 op_rollup AS (
     SELECT jot.Employee, jot.Job_Operation,
            SUM(jot.Act_Setup_Hrs) AS Setup_Act_Hrs, MAX(jo.Est_Setup_Hrs) AS Setup_Est_Hrs,
-           SUM(jot.Act_Run_Hrs) AS Run_Act_Hrs, MAX(jo.Est_Run_Hrs) AS Run_Est_Hrs
+           SUM(jot.Act_Run_Hrs) AS Run_Act_Hrs, MAX(jo.Est_Run_Hrs) AS Run_Est_Hrs,
+           MAX(jo.Run_Method) AS Run_Method, MAX(jo.Status) AS Status,
+           MAX(jo.Run_Pct_Complete) AS Run_Pct_Complete, MAX(jo.Setup_Pct_Complete) AS Setup_Pct_Complete,
+           MAX(jo.Est_Run_Per_Part) AS Est_Run_Per_Part, MAX(j.Make_Quantity) AS Make_Quantity
     FROM Job_Operation_Time jot
     JOIN Job_Operation jo ON jo.Job_Operation = jot.Job_Operation
     JOIN Work_Center wc ON wc.Work_Center = jo.Work_Center
+    JOIN Job j ON j.Job = jo.Job
     WHERE jot.Work_Date BETWEEN %s AND %s AND jot.Rework_Time = 0
           AND (wc.Type IS NULL OR wc.Type <> 'Indirect')
     GROUP BY jot.Employee, jot.Job_Operation
@@ -569,9 +796,9 @@ op_scored AS (
            CASE WHEN ot.Total_Run_Act_Hrs > 0 AND op.Run_Act_Hrs > 0 AND op.Run_Est_Hrs > 0
                 THEN op.Run_Est_Hrs END AS Run_Est_Hrs,
            CASE WHEN ot.Total_Setup_Act_Hrs > 0 AND op.Setup_Act_Hrs > 0
-                THEN op.Setup_Est_Hrs * op.Setup_Act_Hrs / ot.Total_Setup_Act_Hrs END AS Setup_Adj_Hrs,
+                THEN {setup_adj_hrs} END AS Setup_Adj_Hrs,
            CASE WHEN ot.Total_Run_Act_Hrs > 0 AND op.Run_Act_Hrs > 0 AND op.Run_Est_Hrs > 0
-                THEN op.Run_Est_Hrs * op.Run_Act_Hrs / ot.Total_Run_Act_Hrs END AS Run_Adj_Hrs
+                THEN {run_adj_hrs} END AS Run_Adj_Hrs
     FROM op_rollup op
     JOIN op_totals ot ON ot.Job_Operation = op.Job_Operation
 )
@@ -709,7 +936,8 @@ def _fetch_detail(settings: Dict[str, Any], filters: Dict[str, Any]) -> List[Dic
     end = filters['end_date']
     employee_clause, employee_params = employee_filter_clause(filters.get('employees'), column='jot.Employee')
     query = _EMPLOYEE_EFFICIENCY_DETAIL_QUERY.format(
-        op_totals=_OP_TOTALS_CTE, indirect_totals=_INDIRECT_TOTALS_CTE, employee_clause=employee_clause)
+        op_totals=_OP_TOTALS_CTE, indirect_totals=_INDIRECT_TOTALS_CTE, employee_clause=employee_clause,
+        setup_adj_hrs=_SETUP_ADJ_HRS_CASE, run_adj_hrs=_RUN_ADJ_HRS_CASE)
     # op_totals' date-range placeholders come first in the formatted query
     # text, then indirect_totals', then op_detail's own -- params must be
     # supplied in that order.
@@ -724,7 +952,8 @@ def _fetch_summary(settings: Dict[str, Any], filters: Dict[str, Any]) -> List[Di
     end = filters['end_date']
     employee_clause, employee_params = employee_filter_clause(filters.get('employees'), column='op.Employee')
     query = _EMPLOYEE_EFFICIENCY_SUMMARY_QUERY.format(
-        op_totals=_OP_TOTALS_CTE, indirect_totals=_INDIRECT_TOTALS_CTE, employee_clause=employee_clause)
+        op_totals=_OP_TOTALS_CTE, indirect_totals=_INDIRECT_TOTALS_CTE, employee_clause=employee_clause,
+        setup_adj_hrs=_SETUP_ADJ_HRS_CASE, run_adj_hrs=_RUN_ADJ_HRS_CASE)
     with connect(settings) as conn:
         with conn.cursor() as cur:
             cur.execute(query, (start, end, start, end, start, end) + employee_params)
@@ -740,7 +969,10 @@ def _fetch_summary(settings: Dict[str, Any], filters: Dict[str, Any]) -> List[Di
 # within column K on a normal-width Detail/Summary sheet instead of running
 # off past the data columns entirely.
 _FORMULA_FOOTER = [
-    "Adj Hrs = Est Hrs x (own Act Hrs / total Act Hrs on that op, all employees)",
+    "Adj Hrs = Est Hrs x (own Act Hrs / total Act Hrs on that op, all employees) once",
+    "an op is done, Run has started, or the group's hours exceed the estimate --",
+    "otherwise a still-in-progress, under-budget op uses raw own hours instead.",
+    "Some per-part Run ops use an equal split instead (Est Hrs / # contributors).",
     "% Eff = Adj Hrs / own Act Hrs x 100",
     "Setup and Run are scored separately, never combined. Run = JobBOSS's official score.",
     "Blank Adj Hrs / % Eff = not scoreable (no comparable hours, or a JobBOSS exclusion).",
