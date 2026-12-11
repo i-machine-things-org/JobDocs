@@ -1037,7 +1037,7 @@ class SearchIndex:
         escaped = _escape_like(drawing)
         like = f'%{escaped}%'
         query = ("SELECT * FROM bp_files WHERE filename LIKE ? ESCAPE '\\' COLLATE NOCASE"
-                  " AND filename LIKE '%.pdf' ESCAPE '\\' COLLATE NOCASE")
+                 " AND filename LIKE '%.pdf' ESCAPE '\\' COLLATE NOCASE")
         params: list = [like]
         if customer:
             query += " AND customer = ? COLLATE NOCASE"
@@ -1071,7 +1071,7 @@ class SearchIndex:
                 escaped = _escape_like(drawing)
                 like = f'%{escaped}%'
                 query = ("SELECT * FROM bp_files WHERE filename LIKE ? ESCAPE '\\' COLLATE NOCASE"
-                          " AND filename LIKE '%.pdf' ESCAPE '\\' COLLATE NOCASE")
+                         " AND filename LIKE '%.pdf' ESCAPE '\\' COLLATE NOCASE")
                 params: list = [like]
                 if customer:
                     query += " AND customer = ? COLLATE NOCASE"
