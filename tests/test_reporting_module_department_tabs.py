@@ -29,11 +29,11 @@ def test_group_rows_by_department_preserves_first_seen_order():
     rows = [
         ['Bugs', 'MACHINING'],
         ['Daffy', 'WELDING'],
-        ['Praline', 'MACHINING'],
+        ['Elmer', 'MACHINING'],
     ]
     groups = _group_rows_by_department(rows, department_col=1)
     assert [dept for dept, _ in groups] == ['MACHINING', 'WELDING']
-    assert groups[0][1] == [['Bugs', 'MACHINING'], ['Praline', 'MACHINING']]
+    assert groups[0][1] == [['Bugs', 'MACHINING'], ['Elmer', 'MACHINING']]
     assert groups[1][1] == [['Daffy', 'WELDING']]
 
 
