@@ -12,12 +12,16 @@ requires editing it.
 
 import sys
 import csv
+import dataclasses
 import html
+import json
+import os
 import re
+import sqlite3
 import tempfile
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Dict, List, Optional
 from PyQt6.QtCore import QDate, QThread, pyqtSignal, QObject, QEvent, Qt, QTimer, QUrl
 from PyQt6.QtGui import QColor, QDesktopServices
 from PyQt6.QtWidgets import (
@@ -29,6 +33,7 @@ from PyQt6 import uic
 
 from core.base_module import BaseModule
 from shared.jobboss_db import is_configured, test_connection, fetch_customers, fetch_employees
+from shared.utils import get_config_dir, sanitize_filename
 from modules.reporting.reports import REPORTS, REPORT_TYPES
 
 # Exported cells (Description/Notes/Customer/PO etc.) are free text sourced
@@ -64,6 +69,42 @@ def _neutralize_formula_cell(value: str) -> str:
 # special float instead of leaving it as text.
 _SIMPLE_NUMBER_RE = re.compile(r'^-?\d+(\.\d+)?$')
 
+# A job folder on disk is only ever named starting with the plain digit run
+# of its job number (SearchIndex._parse_job_folder() uses this same regex) --
+# an assembly sub-component's own Job value (e.g. "30274A") has no folder of
+# its own, only its parent ("30274") does (see job_report.py's Assembly_Level
+# comment), so resolving a job-folder hyperlink always looks up this leading
+# digit run, never the full Job cell value verbatim.
+_JOB_NUMBER_PREFIX_RE = re.compile(r'^(\d+)')
+
+_WORD_RE = re.compile(r'[A-Za-z0-9]+')
+
+
+def _is_customer_word_prefix_match(customer_words: List[str], folder_name: str) -> bool:
+    """True if folder_name's words, in order, each start with the
+    corresponding word in customer_words (case-insensitively) -- e.g.
+    customer_words ['FABCO', 'SYS'] matches folder_name "Fabco Systems LLC"
+    ('Fabco'.startswith('fabco'), 'Systems'.startswith('sys')), with the
+    real folder name allowed extra trailing words ("LLC") the abbreviated
+    JobBOSS value has no counterpart for.
+
+    Backs _customer_reports_dir()'s fallback match for when the JobBOSS DB's
+    Customer field is a genuine abbreviation of the real company name, not
+    just a case/whitespace variant of it (confirmed live against a real
+    shop's data) -- very common with older ERP installs, where the Customer
+    field historically had a short length limit. Only ever called as a
+    fallback after an exact (normalized) match already failed, and the
+    caller requires the set of matching folders to be exactly one before
+    trusting any result from this -- a short/generic customer value (e.g.
+    "ABC") could otherwise match several unrelated real customers, and
+    guessing wrong here is worse than not guessing at all (see
+    _customer_reports_dir()).
+    """
+    folder_words = _WORD_RE.findall(folder_name)
+    if not customer_words or len(customer_words) > len(folder_words):
+        return False
+    return all(fw.casefold().startswith(cw.casefold()) for cw, fw in zip(customer_words, folder_words))
+
 
 def _numeric_or_text(value: str):
     """A numeric-looking cell value as a real int/float, or the original
@@ -97,23 +138,42 @@ def _numeric_or_text(value: str):
     return as_int if str(as_int) == value else value
 
 
+def _report_name_words(report_type: Optional[str]) -> str:
+    """Each run of letters/digits in report_type, title-cased and
+    concatenated (regex split on everything else: spaces, "-", etc.) -- e.g.
+    "Employee Efficiency - Detail" -> "EmployeeEfficiencyDetail". Shared by
+    _default_export_filename() and _customer_facing_export_filename() below.
+    Falls back to a plain "Report" if report_type is somehow unset
+    (export_report() always sets it before either caller runs, but this
+    stays a safe default rather than crashing on None).
+    """
+    words = re.findall(r'[A-Za-z0-9]+', report_type or '') or ['Report']
+    return ''.join(w.capitalize() for w in words)
+
+
 def _default_export_filename(report_type: Optional[str], fmt: str) -> str:
-    """"JD_<ReportName>.<fmt>" -- e.g. "Job Report" -> "JD_JobReport.xlsx",
-    "Employee Efficiency - Detail" -> "JD_EmployeeEfficiencyDetail.xlsx".
+    """"JD_<ReportName>.<fmt>" -- e.g. "Job Report" -> "JD_JobReport.xlsx".
     Replaces the old timestamp-based "report_20261021_120144.xlsx" name,
     which told a user nothing about which report a file was without opening
     it -- especially awkward once several exports pile up in one folder.
-
-    Each run of letters/digits in the report name is title-cased and
-    concatenated (regex split on everything else: spaces, "-", etc.), so
-    capitalization is normalized rather than copied verbatim -- "Jobs by
-    Customer" becomes "JobsByCustomer", not "JobsbyCustomer". Falls back to
-    a plain "Report" name if report_type is somehow unset (export_report()
-    always sets it before this is called, but this stays a safe default
-    rather than crashing on None).
     """
-    words = re.findall(r'[A-Za-z0-9]+', report_type or '') or ['Report']
-    return f"JD_{''.join(w.capitalize() for w in words)}.{fmt}"
+    return f"JD_{_report_name_words(report_type)}.{fmt}"
+
+
+def _customer_facing_export_filename(customer: str, report_type: Optional[str], fmt: str) -> str:
+    """"JD-<Customer>-<ReportName><YYYYMMDD>.<fmt>" -- the naming convention
+    for a customer-facing export (see ReportDefinition.
+    customer_facing_hidden_columns), distinct from _default_export_filename()'s
+    internal "JD_<ReportName>.<fmt>" so the two are never confused sitting in
+    the same folder. E.g. "JD-ACME Corp-JobReport20261210.xlsx".
+
+    customer is free text straight out of the JobBOSS DB, not guaranteed to
+    be filename-safe (unlike report_type, which only ever comes from this
+    app's own REPORT_TYPES) -- run through sanitize_filename() first.
+    """
+    safe_customer = sanitize_filename(customer).strip() or 'Customer'
+    datestamp = datetime.now().strftime('%Y%m%d')
+    return f"JD-{safe_customer}-{_report_name_words(report_type)}{datestamp}.{fmt}"
 
 
 def _group_rows_by_department(data_rows: list, department_col: int) -> list:
@@ -317,7 +377,9 @@ _PCT_DISPLAY_FORMAT = '0"%"'
 
 
 def _write_xlsx_report_sheet(ws, title_block: list, headers: list, data_rows: list, report_def,
-                             average_row: Optional[list] = None, table_name: str = "ReportTable"):
+                             average_row: Optional[list] = None, table_name: str = "ReportTable",
+                             job_link_map: Optional[Dict[str, str]] = None,
+                             drawing_link_map: Optional[Dict[str, str]] = None):
     """Write one worksheet's worth of a report export: title block, header
     row, data rows, row_highlight() fill, bold styling, an Excel Table/
     AutoFilter, an optional trailing average row, and the report's footer
@@ -330,6 +392,14 @@ def _write_xlsx_report_sheet(ws, title_block: list, headers: list, data_rows: li
     Table block, same placement reasoning as footer_lines below -- never
     part of the Table's own range, so Excel's AutoFilter/sort can't reorder
     it away from the bottom.
+
+    job_link_map/drawing_link_map (from ReportingModule._resolve_job_links()/
+    _resolve_drawing_links()) each map a raw cell value in their respective
+    report_def.job_number_column/drawing_column to a file:// URI; a cell
+    whose value isn't in the relevant map (no report-level link column for
+    it, index unavailable, or that particular value not resolved) is left
+    as plain text -- this is strictly additive styling, never required for
+    a correct export.
     """
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
@@ -362,6 +432,17 @@ def _write_xlsx_report_sheet(ws, title_block: list, headers: list, data_rows: li
         if report_def else set()
     )
 
+    # (column index, value -> URI map) pairs to turn into clickable
+    # hyperlinks below -- a list rather than two hardcoded variables so a
+    # future third link column doesn't need its own copy of the same
+    # apply-the-hyperlink loop.
+    link_columns = []
+    if report_def:
+        if report_def.job_number_column in report_def.columns and job_link_map:
+            link_columns.append((report_def.columns.index(report_def.job_number_column), job_link_map))
+        if report_def.drawing_column in report_def.columns and drawing_link_map:
+            link_columns.append((report_def.columns.index(report_def.drawing_column), drawing_link_map))
+
     ws.append(safe_headers)
     for row in data_rows:
         ws.append([_numeric_or_text(v) for v in row])
@@ -377,6 +458,12 @@ def _write_xlsx_report_sheet(ws, title_block: list, headers: list, data_rows: li
         for col_idx, value in enumerate(row, start=1):
             if isinstance(value, str) and '\n' in value:
                 ws.cell(row=ws.max_row, column=col_idx).alignment = Alignment(wrap_text=True, vertical='top')
+        for col_idx, link_map in link_columns:
+            target = link_map.get(row[col_idx])
+            if target:
+                link_cell = ws.cell(row=ws.max_row, column=col_idx + 1)
+                link_cell.hyperlink = target
+                link_cell.font = Font(color='0563C1', underline='single')
 
     # Same row_highlight() flag as the on-screen report_table
     # (_on_report_rows) -- reapplied here from the exported string values
@@ -397,6 +484,13 @@ def _write_xlsx_report_sheet(ws, title_block: list, headers: list, data_rows: li
     ws['A1'].font = Font(bold=True, size=12)
     for cell in ws[header_row_idx]:
         cell.font = Font(bold=True)
+    # Freeze everything at/above the column header row (title block + the
+    # header row itself) so it stays visible in Excel while scrolling
+    # through data rows below -- applies to every report type's export
+    # since they all funnel through this one function. Column A (not, say,
+    # "B{row}") means no columns are frozen, only rows -- a wide report like
+    # Job Report should still scroll its later columns normally.
+    ws.freeze_panes = f"A{header_row_idx + 1}"
     for col_cells in ws.columns:
         width = max((len(str(c.value)) for c in col_cells if c.value is not None), default=0)
         ws.column_dimensions[col_cells[0].column_letter].width = max(10, min(40, width + 2))
@@ -693,6 +787,7 @@ class ReportingModule(BaseModule):
         self.employee_filter_btn = None
         self.department_split_check = None
         self.exclude_assemblies_check = None
+        self.customer_facing_check = None
         self.report_start_date = None
         self.report_end_date = None
         self._available_customers = []
@@ -700,6 +795,7 @@ class ReportingModule(BaseModule):
         self._available_employees = []
         self._selected_employees = []
         self._last_department_split = False
+        self._last_customer_facing = False
 
         self._db_ready = False
         self._connect_worker = None
@@ -749,6 +845,7 @@ class ReportingModule(BaseModule):
         self.employee_filter_btn = widget.employee_filter_btn
         self.department_split_check = widget.department_split_check
         self.exclude_assemblies_check = widget.exclude_assemblies_check
+        self.customer_facing_check = widget.customer_facing_check
         self.report_start_date = widget.report_start_date
         self.report_end_date = widget.report_end_date
         # End defaults to today, not "(No Filter)" -- "through today" is the
@@ -790,6 +887,7 @@ class ReportingModule(BaseModule):
         self.generate_report_btn.clicked.connect(self.generate_report)
         self.customer_filter_btn.clicked.connect(self._open_customer_picker)
         self.employee_filter_btn.clicked.connect(self._open_employee_picker)
+        self.customer_facing_check.toggled.connect(self._on_customer_facing_toggled)
         widget.export_report_btn.clicked.connect(self.export_report)
 
         # Populated from the reports registry, not reporting_tab.ui's XML --
@@ -830,9 +928,31 @@ class ReportingModule(BaseModule):
         self.customer_filter_btn.setEnabled(report_def.uses_customer_filter)
         self.employee_filter_btn.setEnabled(report_def.uses_employee_filter)
         self.department_split_check.setEnabled(report_def.uses_department_tabs)
-        self.exclude_assemblies_check.setEnabled(report_def.uses_exclude_assemblies)
+        # A customer-facing export forces sub-jobs excluded regardless of
+        # this checkbox (see generate_report()) -- disabled while Customer-
+        # Facing Export is checked so it can't look unchecked/editable while
+        # that's happening. _on_customer_facing_toggled() is what actually
+        # checks it when the user turns Customer-Facing Export on.
+        self.exclude_assemblies_check.setEnabled(
+            report_def.uses_exclude_assemblies and not self.customer_facing_check.isChecked()
+        )
+        self.customer_facing_check.setEnabled(bool(report_def.customer_facing_hidden_columns))
         self.report_start_date.setEnabled(report_def.uses_dates)
         self.report_end_date.setEnabled(report_def.uses_dates)
+
+    def _on_customer_facing_toggled(self, checked: bool):
+        """Force "Exclude assembly sub-jobs" on (and disable it) while
+        Customer-Facing Export is checked -- a customer-facing report must
+        never include a sub-job like "30274A" under parent "30274".
+        generate_report() enforces the actual query filter unconditionally
+        in this case regardless of UI state; this just keeps the checkbox
+        from visibly showing "unchecked" while that's happening, the same
+        "don't silently ignore whatever's set" rule _update_filter_enabled_state
+        already follows for the other filters.
+        """
+        if checked:
+            self.exclude_assemblies_check.setChecked(True)
+        self._update_filter_enabled_state(self.report_type_combo.currentText())
 
     def _report_columns(self, report_type: str) -> tuple:
         """The row-dict keys to pull into report_table, in column order, for report_type."""
@@ -1056,11 +1176,26 @@ class ReportingModule(BaseModule):
         report_def = REPORTS[report_type]
         filters = {}
 
+        customer_facing = bool(report_def.customer_facing_hidden_columns) and self.customer_facing_check.isChecked()
+        if customer_facing and len(self._selected_customers) != 1:
+            self.show_error(
+                "Customer-Facing Export",
+                "Select exactly one customer (Customer filter) before generating a customer-facing export."
+            )
+            return
+
         if report_def.uses_customer_filter and self._selected_customers:
             filters['customers'] = list(self._selected_customers)
         if report_def.uses_employee_filter and self._selected_employees:
             filters['employees'] = list(self._selected_employees)
-        if report_def.uses_exclude_assemblies and self.exclude_assemblies_check.isChecked():
+        # A customer-facing export must never include assembly sub-jobs
+        # (e.g. "30274A" under parent "30274") regardless of the "Exclude
+        # assembly sub-jobs" checkbox's own state -- _on_customer_facing_toggled()
+        # already forces that checkbox checked+disabled while this is on, but
+        # the actual guarantee has to live here too: a report type with no
+        # uses_exclude_assemblies support can't be forced either way, and
+        # this is what the query itself (not just what gets exported) obeys.
+        if report_def.uses_exclude_assemblies and (self.exclude_assemblies_check.isChecked() or customer_facing):
             filters['exclude_assemblies'] = True
 
         if report_def.uses_dates:
@@ -1092,10 +1227,12 @@ class ReportingModule(BaseModule):
 
         self._last_report_type = report_type
         self._last_filters = filters
-        # Captured at generate time, not read fresh at export time -- the
-        # checkbox can change (or the report type can switch, disabling it)
-        # while this run's results still sit in report_table unexported.
+        # Both captured at generate time, not read fresh at export time --
+        # either checkbox (or the report type, or the Customer filter) can
+        # change while this run's results still sit in report_table
+        # unexported, and export should reflect what was actually queried.
         self._last_department_split = report_def.uses_department_tabs and self.department_split_check.isChecked()
+        self._last_customer_facing = customer_facing
 
         self._report_worker = _ReportWorker(self._jobboss_settings(), report_type, filters)
         self._report_worker.success.connect(self._on_report_rows)
@@ -1184,8 +1321,44 @@ class ReportingModule(BaseModule):
         rows.append([])
         return rows
 
+    def _effective_report_def(self):
+        """REPORTS[self._last_report_type], adjusted for a customer-facing
+        export (self._last_customer_facing): report_def.
+        customer_facing_hidden_columns dropped from `columns`, and
+        job_number_column/drawing_column both cleared so a customer-facing
+        file never gets a job-folder or blueprint-PDF hyperlink (a local
+        filesystem path, meaningless -- and a minor information leak --
+        once it leaves this machine).
+
+        Every export method (_export_csv/_export_pdf/_export_xlsx) calls
+        this instead of REPORTS.get(...) directly, since row_highlight and
+        link resolution all key off report_def.columns *positionally* --
+        they need to see the same (possibly narrowed) column set
+        _export_table_rows() below actually wrote, or they'd point at the
+        wrong cell. ReportDefinition is a frozen dataclass, so this returns
+        a new instance via dataclasses.replace() rather than mutating the
+        shared registry entry.
+        """
+        report_def = REPORTS.get(self._last_report_type)
+        if report_def is None or not self._last_customer_facing or not report_def.customer_facing_hidden_columns:
+            return report_def
+        hidden = set(report_def.customer_facing_hidden_columns)
+        kept_columns = tuple(key for key in report_def.columns if key not in hidden)
+        return dataclasses.replace(report_def, columns=kept_columns, job_number_column=None, drawing_column=None)
+
     def _export_table_rows(self) -> tuple:
-        """(headers, data_rows) from report_table, as plain strings."""
+        """(headers, data_rows) from report_table, as plain strings -- with
+        any customer_facing_hidden_columns dropped first when
+        self._last_customer_facing is set, so every export format gets the
+        same narrowed shape from this one place rather than each
+        re-implementing the column filter.
+
+        Positions are resolved against the FULL (unfiltered) report_def.columns
+        here, matching how report_table itself was populated in
+        _on_report_rows() -- then _effective_report_def() above filters that
+        same tuple the same way, so the two stay aligned for row_highlight/
+        job-link lookups downstream.
+        """
         headers = [
             self.report_table.horizontalHeaderItem(col).text()
             for col in range(self.report_table.columnCount())
@@ -1196,6 +1369,14 @@ class ReportingModule(BaseModule):
                 self.report_table.item(row, col).text() if self.report_table.item(row, col) else ""
                 for col in range(self.report_table.columnCount())
             ])
+
+        report_def = REPORTS.get(self._last_report_type)
+        if self._last_customer_facing and report_def and report_def.customer_facing_hidden_columns:
+            hidden = set(report_def.customer_facing_hidden_columns)
+            keep_idx = [i for i, key in enumerate(report_def.columns) if key not in hidden]
+            headers = [headers[i] for i in keep_idx]
+            data_rows = [[row[i] for i in keep_idx] for row in data_rows]
+
         return headers, data_rows
 
     _EXPORT_FILTERS = {
@@ -1222,11 +1403,35 @@ class ReportingModule(BaseModule):
             return
         fmt = dialog.selected_format()
         destination = dialog.selected_destination()
-        default_name = _default_export_filename(self._last_report_type, fmt)
+
+        # The special "JD-<Customer>-..." filename only applies to an actual
+        # Customer-Facing Export (generate_report() already refused to run
+        # one without exactly one customer selected, so _last_filters
+        # ['customers'] is guaranteed to hold exactly that one name here).
+        # The default SAVE LOCATION below is broader: it applies to every
+        # report filtered down to exactly one customer, Customer-Facing or
+        # not -- most reports get run for one customer at a time, and all of
+        # them belong in that customer's own folder regardless of this
+        # particular export's naming/column-stripping.
+        single_customer = self._last_filters.get('customers')
+        single_customer = single_customer[0] if single_customer and len(single_customer) == 1 else None
+        if self._last_customer_facing:
+            default_name = _customer_facing_export_filename(single_customer, self._last_report_type, fmt)
+        else:
+            default_name = _default_export_filename(self._last_report_type, fmt)
 
         if destination == 'disk':
+            # Defaults into that customer's own Reports folder instead of
+            # Qt's remembered last-used directory (or the process's CWD, if
+            # no QFileDialog has been used yet this session) -- the save
+            # dialog should open somewhere useful without the user having to
+            # navigate there by hand every time. Falls back to a bare
+            # filename (Qt's own default behavior) if no matching customer
+            # folder is found on disk.
+            reports_dir = self._customer_reports_dir(single_customer) if single_customer else None
+            default_path = os.path.join(reports_dir, default_name) if reports_dir else default_name
             file_path, _selected_filter = QFileDialog.getSaveFileName(
-                self._widget, "Export Report", default_name, self._EXPORT_FILTERS[fmt]
+                self._widget, "Export Report", default_path, self._EXPORT_FILTERS[fmt]
             )
             if not file_path:
                 return
@@ -1267,7 +1472,7 @@ class ReportingModule(BaseModule):
     def _export_csv(self, file_path: str):
         headers, data_rows = self._export_table_rows()
         safe_rows = [[_neutralize_formula_cell(v) for v in row] for row in data_rows]
-        report_def = REPORTS.get(self._last_report_type)
+        report_def = self._effective_report_def()
         # utf-8-sig, not the platform-default encoding (cp1252 on Windows) --
         # a customer name or note containing a character outside cp1252 would
         # otherwise raise UnicodeEncodeError and fail the export; the BOM also
@@ -1298,7 +1503,7 @@ class ReportingModule(BaseModule):
 
         title_block = self._export_title_block()
         headers, data_rows = self._export_table_rows()
-        report_def = REPORTS.get(self._last_report_type)
+        report_def = self._effective_report_def()
 
         highlighted_cells = set()
         if report_def and report_def.row_highlight:
@@ -1354,7 +1559,7 @@ class ReportingModule(BaseModule):
         # columns never start with a trigger char, so the highlight lookup
         # below (which reads these same data_rows by index) is unaffected.
         data_rows = [[_neutralize_formula_cell(v) for v in row] for row in data_rows]
-        report_def = REPORTS.get(self._last_report_type)
+        report_def = self._effective_report_def()
 
         department_col = None
         if (self._last_department_split and report_def is not None
@@ -1369,6 +1574,21 @@ class ReportingModule(BaseModule):
             }
 
         uses_total_rows = bool(report_def and report_def.uses_employee_total_rows)
+
+        job_link_map: Dict[str, str] = {}
+        if report_def is not None and report_def.job_number_column in report_def.columns:
+            job_col_idx = report_def.columns.index(report_def.job_number_column)
+            job_link_map = self._resolve_job_links([row[job_col_idx] for row in data_rows])
+
+        drawing_link_map: Dict[str, str] = {}
+        if (report_def is not None and report_def.drawing_column in report_def.columns
+                and report_def.job_number_column in report_def.columns):
+            drawing_col_idx = report_def.columns.index(report_def.drawing_column)
+            job_col_idx = report_def.columns.index(report_def.job_number_column)
+            drawing_link_map = self._resolve_drawing_links(
+                [row[job_col_idx] for row in data_rows],
+                [row[drawing_col_idx] for row in data_rows],
+            )
 
         wb = Workbook()
         if department_col is not None:
@@ -1385,15 +1605,257 @@ class ReportingModule(BaseModule):
                 sheet_rows = _employee_total_rows(rows, report_def) if uses_total_rows else rows
                 _write_xlsx_report_sheet(
                     ws, title_block, headers, sheet_rows, report_def,
-                    average_row=avg_row, table_name=table_name)
+                    average_row=avg_row, table_name=table_name,
+                    job_link_map=job_link_map, drawing_link_map=drawing_link_map)
         else:
             ws = wb.active
             ws.title = "Report"
             if uses_total_rows:
                 data_rows = _employee_total_rows(data_rows, report_def)
-            _write_xlsx_report_sheet(ws, title_block, headers, data_rows, report_def)
+            _write_xlsx_report_sheet(
+                ws, title_block, headers, data_rows, report_def,
+                job_link_map=job_link_map, drawing_link_map=drawing_link_map)
 
         wb.save(file_path)
+
+    def _resolve_job_links(self, job_numbers: List[str]) -> Dict[str, str]:
+        """Map each raw Job ID cell value to a file:// URI for its job folder,
+        for _write_xlsx_report_sheet() to turn into a clickable hyperlink.
+
+        Best-effort only -- returns {} (every cell stays plain text) rather
+        than raising whenever the folder can't be confidently resolved: no
+        search index yet (fresh install, background indexer hasn't completed
+        a pass), a query failure, or a job number genuinely not indexed. The
+        lookup key is each value's leading digit run, not the value itself --
+        see _JOB_NUMBER_PREFIX_RE. A resolved path is also confirmed to still
+        exist on disk before being linked, since the index can lag a folder
+        that was since renamed or moved.
+        """
+        search_index = self.app_context.get_search_index()
+        if search_index is None or not search_index.is_populated():
+            return {}
+
+        base_by_value: Dict[str, str] = {}
+        for value in job_numbers:
+            match = _JOB_NUMBER_PREFIX_RE.match(value or '')
+            if match:
+                base_by_value[value] = match.group(1)
+        if not base_by_value:
+            return {}
+
+        try:
+            found = search_index.find_jobs_by_numbers(list(set(base_by_value.values())))
+        except sqlite3.Error as exc:
+            self.log_message(f"Reporting: job folder link lookup failed ({type(exc).__name__})")
+            return {}
+
+        job_link_map = {}
+        for value, base in base_by_value.items():
+            match = found.get(base)
+            if not match or not os.path.isdir(match['path']):
+                continue
+            try:
+                job_link_map[value] = Path(match['path']).as_uri()
+            except ValueError:
+                continue
+        return job_link_map
+
+    def _resolve_drawing_links(self, job_numbers: List[str], drawings: List[str]) -> Dict[str, str]:
+        """Map each raw Drawing cell value to a file:// URI for its blueprint
+        PDF, for _write_xlsx_report_sheet() to turn into a clickable
+        hyperlink -- same mechanism as _resolve_job_links(), a different
+        column and a different search_index table (bp_files, not jobs).
+
+        job_numbers is the SAME per-row list _resolve_job_links() receives
+        (parallel to drawings, same row order): a blueprint PDF can live in
+        the blueprints directory (indexed in bp_files, checked first via
+        SearchIndex.find_blueprint_pdfs()) OR only inside the job's own
+        folder -- confirmed live, hard-linking a dropped/pre-existing
+        blueprint into both places is only the *default* link_type, and
+        "Add to Existing"'s dest='job' option skips blueprints entirely, so
+        a job whose drawing isn't found via the index gets a second,
+        non-recursive os.listdir() of that job's own resolved folder (same
+        "drawing number somewhere in the filename, ends in .pdf" match
+        SearchIndex.find_blueprint_pdf() itself uses).
+
+        Best-effort only, same as _resolve_job_links(): returns {} or omits
+        a value whenever nothing can be confidently resolved (no search
+        index yet, a query failure, a blank Drawing cell, or a drawing with
+        no PDF actually indexed/present on disk).
+        """
+        search_index = self.app_context.get_search_index()
+        if search_index is None or not search_index.is_populated():
+            return {}
+
+        row_count = len(drawings)
+        # Search terms, stripped, parallel to drawings/job_numbers by row
+        # index -- row index (not a value->row dict) is what lets a drawing
+        # value repeated across multiple jobs still get checked against
+        # EACH of those jobs' own folders below, not just whichever row
+        # happened to come first.
+        terms = [(d or '').strip() for d in drawings]
+        unique_terms = {t for t in terms if t}
+        if not unique_terms:
+            return {}
+
+        try:
+            found = search_index.find_blueprint_pdfs(list(unique_terms))
+        except sqlite3.Error as exc:
+            self.log_message(f"Reporting: drawing link lookup failed ({type(exc).__name__})")
+            found = {}
+
+        # Every row whose term the blueprints index came up empty for, paired
+        # with its own job's base number -- batched into one find_jobs_by_numbers()
+        # call rather than one connection per row, same reasoning as
+        # _resolve_job_links().
+        unresolved = []
+        for i in range(row_count):
+            term = terms[i]
+            if not term or term in found:
+                continue
+            match = _JOB_NUMBER_PREFIX_RE.match(job_numbers[i] or '') if i < len(job_numbers) else None
+            if match:
+                unresolved.append((term, match.group(1)))
+
+        if unresolved:
+            try:
+                job_matches = search_index.find_jobs_by_numbers([base for _, base in unresolved])
+            except sqlite3.Error:
+                job_matches = {}
+            for term, base in unresolved:
+                if term in found:
+                    continue  # an earlier row with the same term already resolved it
+                job_match = job_matches.get(base)
+                if not job_match or not os.path.isdir(job_match['path']):
+                    continue
+                term_lower = term.lower()
+                try:
+                    pdf_name = next(
+                        (name for name in os.listdir(job_match['path'])
+                         if term_lower in name.lower() and name.lower().endswith('.pdf')),
+                        None,
+                    )
+                except OSError:
+                    continue
+                if pdf_name:
+                    found[term] = {'path': os.path.join(job_match['path'], pdf_name)}
+
+        drawing_link_map = {}
+        for i in range(row_count):
+            term = terms[i]
+            if not term:
+                continue
+            match = found.get(term)
+            if not match or not os.path.isfile(match['path']):
+                continue
+            try:
+                drawing_link_map[drawings[i]] = Path(match['path']).as_uri()
+            except ValueError:
+                continue
+        return drawing_link_map
+
+    def _load_customer_aliases(self) -> Dict[str, str]:
+        """Manual JobBOSS-Customer-value -> real-folder-name overrides from
+        customer_aliases.json under get_config_dir() -- the SAME file (same
+        path, same UPPER-cased key convention) the Report Fixer plugin's own
+        "Customer Preview" alias feature already reads/writes
+        (jobdocs-report-fixer/module.py's _load_customer_aliases/
+        _save_customer_alias). Confirmed live to already contain mappings no
+        automatic heuristic could ever reconstruct -- e.g. a renamed/merged
+        customer (one fictitious example: "OLDCORP" -> "Newline Industries
+        Inc") with no textual relationship between the two names at all.
+
+        Read-only here -- this module has no UI for creating a new alias
+        (Report Fixer's does); it only benefits from whatever a user has
+        already confirmed there. Not cached: _customer_reports_dir() is
+        called at most once or twice per export, not in a hot loop, so
+        staying current with Report Fixer's own writes (a separate process'
+        plugin instance, potentially) matters more than saving one file read.
+        """
+        alias_file = get_config_dir() / 'customer_aliases.json'
+        if not alias_file.exists():
+            return {}
+        try:
+            with open(alias_file, 'r', encoding='utf-8') as f:
+                aliases = json.load(f)
+        except (OSError, json.JSONDecodeError) as exc:
+            self.log_message(f"Reporting: couldn't read customer_aliases.json ({type(exc).__name__})")
+            return {}
+        return aliases if isinstance(aliases, dict) else {}
+
+    def _customer_reports_dir(self, customer: str) -> Optional[str]:
+        """The customer's own "Reports" subfolder under customer_files_dir
+        (or itar_customer_files_dir), for defaulting a customer-facing
+        export's save location.
+
+        Only returns a path if the customer's own top-level folder already
+        exists on disk, so this never creates a brand-new customer folder
+        just to hang a Reports subfolder off it. The Reports subfolder
+        itself IS created on demand when missing -- the point of this
+        default is that the user never has to create it by hand first.
+        Returns None (callers then fall back to Qt's own remembered
+        last-used directory) if no matching customer folder is found in
+        either base dir, or if creating the Reports subfolder fails.
+
+        customer is the JobBOSS DB's free-text Customer field (from
+        fetch_customers()'s `SELECT DISTINCT Customer FROM Job`), which is
+        maintained completely independently from the real folder name on
+        disk -- unlike the Job/Quote tabs, whose own customer list (main.py's
+        get_customer_list()) comes straight from folder names, so no
+        matching is needed there at all. Three mismatches are handled, in
+        order of confidence: a manually-confirmed alias (see
+        _load_customer_aliases()) wins outright if its target still exists;
+        failing that, a case/whitespace difference (e.g. DB "ACME CORP " vs.
+        folder "Acme Corp") matches exactly once normalized; failing that, a
+        genuine abbreviation (confirmed live against a real shop's data: DB
+        "FABCO SYS" vs. the real folder "Fabco Systems LLC" -- also present
+        as an alias now, so this heuristic mainly matters for a customer
+        nobody's confirmed yet) falls back to
+        _is_customer_word_prefix_match(), but ONLY if exactly
+        one folder qualifies -- a short/generic customer value matching more
+        than one real folder is treated as unresolvable rather than
+        guessing. Either way the match comes from a real os.listdir() of
+        cf_dir, and the result is built by joining cf_dir with that
+        listing's own exact entry name -- which also means the resulting
+        path is inherently a real child of cf_dir, with no separate
+        path-containment check needed the way joining raw free text
+        directly would require.
+        """
+        normalized_target = customer.strip().casefold()
+        customer_words = _WORD_RE.findall(customer)
+        alias_target = self._load_customer_aliases().get(customer.strip().upper())
+        alias_target_normalized = alias_target.strip().casefold() if alias_target else None
+        for is_itar in (False, True):
+            _blueprints_dir, cf_dir = self.app_context.get_directories(is_itar)
+            if not cf_dir or not os.path.isdir(cf_dir):
+                continue
+            try:
+                entries = [e for e in os.listdir(cf_dir) if os.path.isdir(os.path.join(cf_dir, e))]
+            except OSError:
+                continue
+
+            match = None
+            if alias_target_normalized:
+                match = next((e for e in entries if e.strip().casefold() == alias_target_normalized), None)
+            if match is None:
+                match = next((e for e in entries if e.strip().casefold() == normalized_target), None)
+            if match is None:
+                candidates = [e for e in entries if _is_customer_word_prefix_match(customer_words, e)]
+                if len(candidates) == 1:
+                    match = candidates[0]
+            if match is None:
+                continue
+
+            reports_dir = os.path.join(cf_dir, match, 'Reports')
+            try:
+                os.makedirs(reports_dir, exist_ok=True)
+            except OSError as exc:
+                self.log_message(
+                    f"Reporting: couldn't create Reports folder for {customer} ({type(exc).__name__})"
+                )
+                return None
+            return reports_dir
+        return None
 
     def cleanup(self):
         """Cleanup resources.
