@@ -379,7 +379,7 @@ _PCT_DISPLAY_FORMAT = '0"%"'
 def _write_xlsx_report_sheet(ws, title_block: list, headers: list, data_rows: list, report_def,
                              average_row: Optional[list] = None, table_name: str = "ReportTable",
                              job_link_map: Optional[Dict[str, str]] = None,
-                             drawing_link_map: Optional[Dict[str, str]] = None):
+                             drawing_links: Optional[List[Optional[str]]] = None):
     """Write one worksheet's worth of a report export: title block, header
     row, data rows, row_highlight() fill, bold styling, an Excel Table/
     AutoFilter, an optional trailing average row, and the report's footer
@@ -393,13 +393,18 @@ def _write_xlsx_report_sheet(ws, title_block: list, headers: list, data_rows: li
     part of the Table's own range, so Excel's AutoFilter/sort can't reorder
     it away from the bottom.
 
-    job_link_map/drawing_link_map (from ReportingModule._resolve_job_links()/
-    _resolve_drawing_links()) each map a raw cell value in their respective
-    report_def.job_number_column/drawing_column to a file:// URI; a cell
-    whose value isn't in the relevant map (no report-level link column for
-    it, index unavailable, or that particular value not resolved) is left
-    as plain text -- this is strictly additive styling, never required for
-    a correct export.
+    job_link_map (from ReportingModule._resolve_job_links()) maps a raw
+    report_def.job_number_column cell VALUE to a file:// URI -- value-keyed
+    is correct there, since two rows sharing the same Job ID really are the
+    same job. drawing_links (from _resolve_drawing_links()) is instead one
+    URI-or-None per ROW, same order as data_rows: two different jobs can
+    show the same Drawing text while each having a different job-only PDF,
+    so a value-keyed map could only hold one of them and would wrongly
+    apply it to both rows (CodeRabbit finding on PR #357). Either way, a
+    cell with no resolved link (no report-level link column, index
+    unavailable, or that particular value/row not resolved) is left as
+    plain text -- this is strictly additive styling, never required for a
+    correct export.
     """
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
@@ -432,19 +437,24 @@ def _write_xlsx_report_sheet(ws, title_block: list, headers: list, data_rows: li
         if report_def else set()
     )
 
-    # (column index, value -> URI map) pairs to turn into clickable
-    # hyperlinks below -- a list rather than two hardcoded variables so a
-    # future third link column doesn't need its own copy of the same
-    # apply-the-hyperlink loop.
-    link_columns = []
-    if report_def:
-        if report_def.job_number_column in report_def.columns and job_link_map:
-            link_columns.append((report_def.columns.index(report_def.job_number_column), job_link_map))
-        if report_def.drawing_column in report_def.columns and drawing_link_map:
-            link_columns.append((report_def.columns.index(report_def.drawing_column), drawing_link_map))
+    job_col_idx = (
+        report_def.columns.index(report_def.job_number_column)
+        if report_def and report_def.job_number_column in report_def.columns else None
+    )
+    drawing_col_idx = (
+        report_def.columns.index(report_def.drawing_column)
+        if report_def and report_def.drawing_column in report_def.columns else None
+    )
+
+    def _apply_link(col_idx: int, target: Optional[str]):
+        if not target:
+            return
+        link_cell = ws.cell(row=ws.max_row, column=col_idx + 1)
+        link_cell.hyperlink = target
+        link_cell.font = Font(color='0563C1', underline='single')
 
     ws.append(safe_headers)
-    for row in data_rows:
+    for row_idx, row in enumerate(data_rows):
         ws.append([_numeric_or_text(v) for v in row])
         if pct_eff_cols:
             for col_idx in pct_eff_cols:
@@ -458,12 +468,10 @@ def _write_xlsx_report_sheet(ws, title_block: list, headers: list, data_rows: li
         for col_idx, value in enumerate(row, start=1):
             if isinstance(value, str) and '\n' in value:
                 ws.cell(row=ws.max_row, column=col_idx).alignment = Alignment(wrap_text=True, vertical='top')
-        for col_idx, link_map in link_columns:
-            target = link_map.get(row[col_idx])
-            if target:
-                link_cell = ws.cell(row=ws.max_row, column=col_idx + 1)
-                link_cell.hyperlink = target
-                link_cell.font = Font(color='0563C1', underline='single')
+        if job_col_idx is not None and job_link_map:
+            _apply_link(job_col_idx, job_link_map.get(row[job_col_idx]))
+        if drawing_col_idx is not None and drawing_links is not None and row_idx < len(drawing_links):
+            _apply_link(drawing_col_idx, drawing_links[row_idx])
 
     # Same row_highlight() flag as the on-screen report_table
     # (_on_report_rows) -- reapplied here from the exported string values
@@ -1225,28 +1233,48 @@ class ReportingModule(BaseModule):
         self.generate_report_btn.setEnabled(False)
         self.report_status_label.setText(f"Running '{report_type}'...")
 
-        self._last_report_type = report_type
-        self._last_filters = filters
-        # Both captured at generate time, not read fresh at export time --
-        # either checkbox (or the report type, or the Customer filter) can
-        # change while this run's results still sit in report_table
-        # unexported, and export should reflect what was actually queried.
-        self._last_department_split = report_def.uses_department_tabs and self.department_split_check.isChecked()
-        self._last_customer_facing = customer_facing
+        # NOT committed to self._last_* here -- see _on_report_rows(). These
+        # are only *candidate* values for this in-flight query; report_table
+        # still holds the previous run's rows until (and unless) this one
+        # actually succeeds.
+        department_split = report_def.uses_department_tabs and self.department_split_check.isChecked()
 
         self._report_worker = _ReportWorker(self._jobboss_settings(), report_type, filters)
-        self._report_worker.success.connect(self._on_report_rows)
+        self._report_worker.success.connect(
+            lambda rows: self._on_report_rows(rows, report_type, filters, department_split, customer_facing)
+        )
         self._report_worker.error.connect(self._on_report_error)
         self._report_worker.start()
 
-    def _on_report_rows(self, rows: list):
+    def _on_report_rows(self, rows: list, report_type: str, filters: dict,
+                        department_split: bool, customer_facing: bool):
         self.generate_report_btn.setEnabled(True)
 
-        # _last_report_type/_last_filters, not the live combo/field selection
-        # -- both can change while this report is still running in the
-        # background, and these rows were produced from whatever was actually
-        # sent to the worker at generate_report() time.
-        report_type = self._last_report_type
+        # Committed together with the rows, atomically, only on success --
+        # CodeRabbit finding on PR #357: generate_report() used to set these
+        # synchronously before the worker even ran, so a failed re-generate
+        # (e.g. switching to Customer-Facing + a different customer, then
+        # the query erroring) left report_table's STALE rows from the
+        # *previous* successful run paired with the *new* request's
+        # already-updated metadata -- export_report()'s only guard is
+        # rowCount() == 0, which the stale rows don't trip. For a
+        # Customer-Facing export specifically, that mismatch could silently
+        # export a different customer's rows into a file whose Customer ID
+        # column had already been stripped: a real confidentiality leak,
+        # not just a cosmetic label mismatch. Setting these here instead --
+        # in the same method that's about to overwrite report_table's rows,
+        # never called except on confirmed success -- makes that pairing
+        # atomic: either both update together, or (on error) neither does,
+        # leaving the previous coherent report+metadata pair fully intact.
+        self._last_report_type = report_type
+        self._last_filters = filters
+        self._last_department_split = department_split
+        self._last_customer_facing = customer_facing
+
+        # report_type (the parameter, captured at generate_report() time),
+        # not the live combo/field selection -- both can change while this
+        # report is still running in the background, and these rows were
+        # produced from whatever was actually sent to the worker.
         report_def = REPORTS[report_type]
         columns = report_def.columns
         # Apply headers for the report type that was actually queried, not
@@ -1486,6 +1514,22 @@ class ReportingModule(BaseModule):
                 writer.writerow([])
                 writer.writerows([[line] for line in report_def.footer_lines])
 
+    # Ruled-report look shared by the header band and the data table below it
+    # (shop-schedule's printed Foreman's-Report-style layout, adapted to
+    # Qt's HTML/CSS subset). Confirmed empirically, not just by reading Qt's
+    # docs: QTextDocument renders border-bottom-{width,style,color} set on a
+    # <td>/<th> itself, but silently drops the same properties set on the
+    # enclosing <table> -- every rule line below is on a cell, never a table.
+    _PDF_HDR_BORDER = 'border-bottom-width:2px; border-bottom-style:solid; border-bottom-color:#000;'
+    _PDF_TH_STYLE = (
+        'text-align:left; font-size:8pt; font-weight:bold; padding:3px 4px; '
+        'border-bottom-width:1px; border-bottom-style:solid; border-bottom-color:#000;'
+    )
+    _PDF_TD_STYLE = (
+        'padding:3px 4px; vertical-align:top; '
+        'border-bottom-width:1px; border-bottom-style:solid; border-bottom-color:#ccc;'
+    )
+
     def _export_pdf(self, file_path: str):
         """Render the title block, table, and footer as HTML and print it
         to a PDF via Qt's own QTextDocument/QPrinter -- no extra dependency
@@ -1513,21 +1557,45 @@ class ReportingModule(BaseModule):
                 if highlight_key and highlight_key in report_def.columns:
                     highlighted_cells.add((row_idx, report_def.columns.index(highlight_key)))
 
-        parts = ['<html><body style="font-family: sans-serif; font-size: 9pt;">']
-        for i, row in enumerate(title_block):
-            if not row:
-                continue
-            text = " ".join(esc(cell) for cell in row if cell not in (None, ""))
-            style = "font-weight:bold; font-size:13pt;" if i == 0 else "margin:1px 0;"
-            parts.append(f'<p style="{style}">{text}</p>')
+        # _export_title_block() is shared with CSV/xlsx export, so its shape
+        # (a list of [label, value] rows, "Report:" first, "Generated:"
+        # last, a blank spacer row at the very end) stays as-is here too --
+        # just re-laid-out into a 3-column header band instead of printed as
+        # stacked "Label: value" paragraphs: the report name becomes a big
+        # centered title, "Generated:" moves to the right, everything else
+        # (Date Range, and whichever filters this report uses) stacks in
+        # reduced-size text on the left.
+        meta_rows = [row for row in title_block if row]
+        title = esc(meta_rows[0][1]) if meta_rows else esc(self._last_report_type)
+        generated_line = ' '.join(esc(cell) for cell in meta_rows[-1]) if len(meta_rows) > 1 else ''
+        left_lines = [' '.join(esc(cell) for cell in row) for row in meta_rows[1:-1]]
 
-        parts.append('<table border="1" cellspacing="0" cellpadding="4" style="border-collapse:collapse; width:100%;">')
-        parts.append('<tr>' + ''.join(f'<th style="background:#dddddd;">{esc(h)}</th>' for h in headers) + '</tr>')
+        parts = ['<html><body style="font-family: sans-serif; font-size: 9pt; color:#000;">']
+        parts.append('<table width="100%" cellspacing="0" cellpadding="0" style="margin-bottom:10px;"><tr>')
+        parts.append(
+            f'<td width="33%" style="font-size:8pt; vertical-align:bottom; padding-bottom:6px; '
+            f'{self._PDF_HDR_BORDER}">{"<br/>".join(left_lines)}</td>'
+        )
+        parts.append(
+            f'<td width="34%" style="font-size:16pt; font-weight:bold; text-align:center; '
+            f'vertical-align:bottom; padding-bottom:6px; {self._PDF_HDR_BORDER}">{title}</td>'
+        )
+        parts.append(
+            f'<td width="33%" style="font-size:8pt; text-align:right; vertical-align:bottom; '
+            f'padding-bottom:6px; {self._PDF_HDR_BORDER}">{generated_line}</td>'
+        )
+        parts.append('</tr></table>')
+
+        parts.append('<table border="0" cellspacing="0" cellpadding="0" style="width:100%;">')
+        parts.append('<tr>' + ''.join(f'<th style="{self._PDF_TH_STYLE}">{esc(h)}</th>' for h in headers) + '</tr>')
         for row_idx, row in enumerate(data_rows):
             cells = []
             for col_idx, value in enumerate(row):
-                style = ' style="background:#ffcccc;"' if (row_idx, col_idx) in highlighted_cells else ''
-                cells.append(f'<td{style}>{esc(value)}</td>')
+                # Bold red text, not a filled cell background, to match the
+                # same "flag this value" treatment as shop-schedule's print
+                # layout (its .overdue class) rather than JobDocs' prior look.
+                extra = ' color:#cc0000; font-weight:bold;' if (row_idx, col_idx) in highlighted_cells else ''
+                cells.append(f'<td style="{self._PDF_TD_STYLE}{extra}">{esc(value)}</td>')
             parts.append('<tr>' + ''.join(cells) + '</tr>')
         parts.append('</table>')
 
@@ -1580,18 +1648,36 @@ class ReportingModule(BaseModule):
             job_col_idx = report_def.columns.index(report_def.job_number_column)
             job_link_map = self._resolve_job_links([row[job_col_idx] for row in data_rows])
 
-        drawing_link_map: Dict[str, str] = {}
+        drawing_links: Optional[List[Optional[str]]] = None
         if (report_def is not None and report_def.drawing_column in report_def.columns
                 and report_def.job_number_column in report_def.columns):
             drawing_col_idx = report_def.columns.index(report_def.drawing_column)
             job_col_idx = report_def.columns.index(report_def.job_number_column)
-            drawing_link_map = self._resolve_drawing_links(
+            # 'customer' scopes the blueprints-index lookup to each row's own
+            # customer (CodeRabbit follow-up, PR #357, discussion_r4894150639)
+            # -- None (not a missing/empty column) when the report type has
+            # no customer column at all, so _resolve_drawing_links() falls
+            # back to its old unscoped behavior rather than erroring.
+            customer_col_idx = report_def.columns.index('customer') if 'customer' in report_def.columns else None
+            drawing_links = self._resolve_drawing_links(
                 [row[job_col_idx] for row in data_rows],
                 [row[drawing_col_idx] for row in data_rows],
+                [row[customer_col_idx] for row in data_rows] if customer_col_idx is not None else None,
             )
 
         wb = Workbook()
         if department_col is not None:
+            # drawing_links is row-indexed against the full, ungrouped
+            # data_rows -- _group_rows_by_department() redistributes rows
+            # into a different order/subset per department, so those
+            # indices wouldn't line up with each department's own sheet_rows
+            # here. No currently-registered report sets both drawing_column
+            # and uses_department_tabs (only Job Report sets the former, and
+            # it doesn't use department tabs), so this is deliberately left
+            # unsupported rather than re-deriving a per-department index
+            # mapping for a combination that can't happen yet -- safe
+            # failure mode (no drawing links on this branch), not a silent
+            # misalignment.
             used_sheet_names: set = set()
             for i, (department, rows) in enumerate(_group_rows_by_department(data_rows, department_col)):
                 ws = wb.active if i == 0 else wb.create_sheet()
@@ -1605,8 +1691,7 @@ class ReportingModule(BaseModule):
                 sheet_rows = _employee_total_rows(rows, report_def) if uses_total_rows else rows
                 _write_xlsx_report_sheet(
                     ws, title_block, headers, sheet_rows, report_def,
-                    average_row=avg_row, table_name=table_name,
-                    job_link_map=job_link_map, drawing_link_map=drawing_link_map)
+                    average_row=avg_row, table_name=table_name, job_link_map=job_link_map)
         else:
             ws = wb.active
             ws.title = "Report"
@@ -1614,7 +1699,7 @@ class ReportingModule(BaseModule):
                 data_rows = _employee_total_rows(data_rows, report_def)
             _write_xlsx_report_sheet(
                 ws, title_block, headers, data_rows, report_def,
-                job_link_map=job_link_map, drawing_link_map=drawing_link_map)
+                job_link_map=job_link_map, drawing_links=drawing_links)
 
         wb.save(file_path)
 
@@ -1660,75 +1745,112 @@ class ReportingModule(BaseModule):
                 continue
         return job_link_map
 
-    def _resolve_drawing_links(self, job_numbers: List[str], drawings: List[str]) -> Dict[str, str]:
-        """Map each raw Drawing cell value to a file:// URI for its blueprint
-        PDF, for _write_xlsx_report_sheet() to turn into a clickable
-        hyperlink -- same mechanism as _resolve_job_links(), a different
-        column and a different search_index table (bp_files, not jobs).
+    def _resolve_drawing_links(
+        self, job_numbers: List[str], drawings: List[str], customers: Optional[List[str]] = None,
+    ) -> List[Optional[str]]:
+        """One file:// URI (or None) per row, parallel to job_numbers/
+        drawings, for _write_xlsx_report_sheet() to turn into a clickable
+        hyperlink on that exact row's Drawing cell.
 
-        job_numbers is the SAME per-row list _resolve_job_links() receives
-        (parallel to drawings, same row order): a blueprint PDF can live in
-        the blueprints directory (indexed in bp_files, checked first via
-        SearchIndex.find_blueprint_pdfs()) OR only inside the job's own
-        folder -- confirmed live, hard-linking a dropped/pre-existing
-        blueprint into both places is only the *default* link_type, and
-        "Add to Existing"'s dest='job' option skips blueprints entirely, so
-        a job whose drawing isn't found via the index gets a second,
-        non-recursive os.listdir() of that job's own resolved folder (same
-        "drawing number somewhere in the filename, ends in .pdf" match
-        SearchIndex.find_blueprint_pdf() itself uses).
+        customers (parallel to job_numbers/drawings, one per row) scopes
+        each row's blueprints-index lookup to its own customer (CodeRabbit
+        follow-up, PR #357, discussion_r4894150639): without it, a drawing
+        substring matching only ONE customer's indexed PDF is accepted even
+        when that customer isn't the row's own -- SearchIndex.
+        find_blueprint_pdf()'s between-customer ambiguity check only fires
+        when MULTIPLE customers' rows match, so a single wrong-customer
+        match slips through silently. Pass None (or omit) when the calling
+        report type has no customer column of its own -- falls back to the
+        old unscoped lookup for every row rather than crash. Root (standard
+        vs. ITAR) is NOT scoped -- Job Report's own rows (the only caller
+        today) carry no ITAR flag to scope by; see SearchIndex.
+        find_blueprint_pdf()'s own docstring for why that's deliberately
+        left for a future change rather than guessed at here.
 
-        Best-effort only, same as _resolve_job_links(): returns {} or omits
-        a value whenever nothing can be confidently resolved (no search
-        index yet, a query failure, a blank Drawing cell, or a drawing with
-        no PDF actually indexed/present on disk).
+        Row-indexed, not value-keyed like _resolve_job_links()'s dict --
+        CodeRabbit finding on PR #357: two DIFFERENT jobs can show the same
+        Drawing text (e.g. both literally "DWG-SHARED") while each having
+        its own DIFFERENT job-only PDF (not indexed in bp_files at all, so
+        the blueprints-index lookup below can't disambiguate them either).
+        A dict keyed by that shared text could only ever hold one of the
+        two jobs' paths, silently handing the OTHER job's row a link to
+        the wrong PDF. A plain list keeps each row's resolution tied to
+        that row's own job, never shared with another row that merely
+        displays the same drawing text.
+
+        job_numbers is the SAME per-row list _resolve_job_links() receives:
+        a blueprint PDF can live in the blueprints directory (indexed in
+        bp_files, checked first via SearchIndex.find_blueprint_pdfs()) OR
+        only inside the job's own folder -- confirmed live, hard-linking a
+        dropped/pre-existing blueprint into both places is only the
+        *default* link_type, and "Add to Existing"'s dest='job' option
+        skips blueprints entirely, so a job whose drawing isn't found (or
+        whose indexed match no longer exists on disk -- a second
+        CodeRabbit finding on the same PR: a stale index entry must not
+        suppress this fallback) gets a second, non-recursive os.listdir()
+        of that job's own resolved folder (same "drawing number somewhere
+        in the filename, ends in .pdf" match SearchIndex.find_blueprint_pdf()
+        itself uses).
+
+        Best-effort only, same as _resolve_job_links(): a row's entry stays
+        None whenever nothing can be confidently resolved (no search index
+        yet, a query failure, a blank Drawing cell, a drawing with no PDF
+        actually present on disk, or an ambiguous between-customer match --
+        see SearchIndex.find_blueprint_pdfs()).
         """
+        row_count = len(drawings)
+        results: List[Optional[str]] = [None] * row_count
+
         search_index = self.app_context.get_search_index()
         if search_index is None or not search_index.is_populated():
-            return {}
+            return results
 
-        row_count = len(drawings)
-        # Search terms, stripped, parallel to drawings/job_numbers by row
-        # index -- row index (not a value->row dict) is what lets a drawing
-        # value repeated across multiple jobs still get checked against
-        # EACH of those jobs' own folders below, not just whichever row
-        # happened to come first.
         terms = [(d or '').strip() for d in drawings]
-        unique_terms = {t for t in terms if t}
-        if not unique_terms:
-            return {}
+        customer_values = (
+            [(c or '').strip() for c in customers] if customers is not None else [''] * row_count
+        )
+        unique_pairs = {(customer_values[i], terms[i]) for i in range(row_count) if terms[i]}
+        if not unique_pairs:
+            return results
 
         try:
-            found = search_index.find_blueprint_pdfs(list(unique_terms))
+            found = search_index.find_blueprint_pdfs(list(unique_pairs))
         except sqlite3.Error as exc:
             self.log_message(f"Reporting: drawing link lookup failed ({type(exc).__name__})")
             found = {}
 
-        # Every row whose term the blueprints index came up empty for, paired
-        # with its own job's base number -- batched into one find_jobs_by_numbers()
-        # call rather than one connection per row, same reasoning as
-        # _resolve_job_links().
-        unresolved = []
+        def _indexed_path(i: int) -> Optional[str]:
+            match = found.get((customer_values[i], terms[i]))
+            if match and os.path.isfile(match['path']):
+                return match['path']
+            return None
+
+        # Only rows whose indexed match is missing or stale (deleted since
+        # indexing) need the job-folder fallback -- a valid blueprints-index
+        # match always wins. Each row is checked against its OWN job's
+        # folder independently (no shared dict keyed by term), so two jobs
+        # sharing a Drawing value never suppress each other.
+        job_bases: Dict[int, str] = {}
         for i in range(row_count):
             term = terms[i]
-            if not term or term in found:
+            if not term or _indexed_path(i) is not None:
                 continue
             match = _JOB_NUMBER_PREFIX_RE.match(job_numbers[i] or '') if i < len(job_numbers) else None
             if match:
-                unresolved.append((term, match.group(1)))
+                job_bases[i] = match.group(1)
 
-        if unresolved:
+        if job_bases:
+            # Batched into one find_jobs_by_numbers() call rather than one
+            # connection per row, same reasoning as _resolve_job_links().
             try:
-                job_matches = search_index.find_jobs_by_numbers([base for _, base in unresolved])
+                job_matches = search_index.find_jobs_by_numbers(list(set(job_bases.values())))
             except sqlite3.Error:
                 job_matches = {}
-            for term, base in unresolved:
-                if term in found:
-                    continue  # an earlier row with the same term already resolved it
+            for i, base in job_bases.items():
                 job_match = job_matches.get(base)
                 if not job_match or not os.path.isdir(job_match['path']):
                     continue
-                term_lower = term.lower()
+                term_lower = terms[i].lower()
                 try:
                     pdf_name = next(
                         (name for name in os.listdir(job_match['path'])
@@ -1738,21 +1860,23 @@ class ReportingModule(BaseModule):
                 except OSError:
                     continue
                 if pdf_name:
-                    found[term] = {'path': os.path.join(job_match['path'], pdf_name)}
+                    try:
+                        results[i] = Path(os.path.join(job_match['path'], pdf_name)).as_uri()
+                    except ValueError:
+                        continue
 
-        drawing_link_map = {}
         for i in range(row_count):
-            term = terms[i]
-            if not term:
+            if results[i] is not None:
                 continue
-            match = found.get(term)
-            if not match or not os.path.isfile(match['path']):
+            path = _indexed_path(i) if terms[i] else None
+            if path is None:
                 continue
             try:
-                drawing_link_map[drawings[i]] = Path(match['path']).as_uri()
+                results[i] = Path(path).as_uri()
             except ValueError:
                 continue
-        return drawing_link_map
+
+        return results
 
     def _load_customer_aliases(self) -> Dict[str, str]:
         """Manual JobBOSS-Customer-value -> real-folder-name overrides from
@@ -1825,6 +1949,21 @@ class ReportingModule(BaseModule):
         customer_words = _WORD_RE.findall(customer)
         alias_target = self._load_customer_aliases().get(customer.strip().upper())
         alias_target_normalized = alias_target.strip().casefold() if alias_target else None
+
+        # Collect entries from BOTH roots before matching, then apply the
+        # alias/exact/unique-prefix precedence across the combined set --
+        # not per root. (CodeRabbit, PR #357) The old per-root loop
+        # returned on whichever root it checked first (standard, then ITAR)
+        # as soon as THAT root alone produced any match, even a low-
+        # confidence prefix guess -- so a standard-root abbreviation
+        # candidate could win over a higher-confidence alias/exact match
+        # that only exists in the ITAR root. It also let two different
+        # single-candidate prefix matches (one per root) each pass their
+        # own root's "exactly one candidate" uniqueness check, when
+        # combined across both roots the customer value is genuinely
+        # ambiguous between two different real folders -- exactly the case
+        # this heuristic exists to refuse (see this method's own docstring).
+        all_entries: list[tuple[str, str]] = []  # (entry_name, cf_dir)
         for is_itar in (False, True):
             _blueprints_dir, cf_dir = self.app_context.get_directories(is_itar)
             if not cf_dir or not os.path.isdir(cf_dir):
@@ -1833,29 +1972,34 @@ class ReportingModule(BaseModule):
                 entries = [e for e in os.listdir(cf_dir) if os.path.isdir(os.path.join(cf_dir, e))]
             except OSError:
                 continue
+            all_entries.extend((e, cf_dir) for e in entries)
 
-            match = None
-            if alias_target_normalized:
-                match = next((e for e in entries if e.strip().casefold() == alias_target_normalized), None)
-            if match is None:
-                match = next((e for e in entries if e.strip().casefold() == normalized_target), None)
-            if match is None:
-                candidates = [e for e in entries if _is_customer_word_prefix_match(customer_words, e)]
-                if len(candidates) == 1:
-                    match = candidates[0]
-            if match is None:
-                continue
+        match = None
+        match_cf_dir = None
+        if alias_target_normalized:
+            found = next(((e, d) for e, d in all_entries if e.strip().casefold() == alias_target_normalized), None)
+            if found:
+                match, match_cf_dir = found
+        if match is None:
+            found = next(((e, d) for e, d in all_entries if e.strip().casefold() == normalized_target), None)
+            if found:
+                match, match_cf_dir = found
+        if match is None:
+            candidates = [(e, d) for e, d in all_entries if _is_customer_word_prefix_match(customer_words, e)]
+            if len(candidates) == 1:
+                match, match_cf_dir = candidates[0]
+        if match is None:
+            return None
 
-            reports_dir = os.path.join(cf_dir, match, 'Reports')
-            try:
-                os.makedirs(reports_dir, exist_ok=True)
-            except OSError as exc:
-                self.log_message(
-                    f"Reporting: couldn't create Reports folder for {customer} ({type(exc).__name__})"
-                )
-                return None
-            return reports_dir
-        return None
+        reports_dir = os.path.join(match_cf_dir, match, 'Reports')
+        try:
+            os.makedirs(reports_dir, exist_ok=True)
+        except OSError as exc:
+            self.log_message(
+                f"Reporting: couldn't create Reports folder for {customer} ({type(exc).__name__})"
+            )
+            return None
+        return reports_dir
 
     def cleanup(self):
         """Cleanup resources.
