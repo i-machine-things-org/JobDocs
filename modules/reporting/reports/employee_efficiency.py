@@ -969,8 +969,10 @@ def _fetch_summary(settings: Dict[str, Any], filters: Dict[str, Any]) -> List[Di
 # within column K on a normal-width Detail/Summary sheet instead of running
 # off past the data columns entirely.
 _FORMULA_FOOTER = [
-    "Setup Adj Hrs = Est Hrs x (own Act Hrs / total Act Hrs on that op, all employees)",
-    "Run Adj Hrs: same, or an equal split (Est Hrs / # contributors) for some per-part ops",
+    "Adj Hrs = Est Hrs x (own Act Hrs / total Act Hrs on that op, all employees) once",
+    "an op is done, Run has started, or the group's hours exceed the estimate --",
+    "otherwise a still-in-progress, under-budget op uses raw own hours instead.",
+    "Some per-part Run ops use an equal split instead (Est Hrs / # contributors).",
     "% Eff = Adj Hrs / own Act Hrs x 100",
     "Setup and Run are scored separately, never combined. Run = JobBOSS's official score.",
     "Blank Adj Hrs / % Eff = not scoreable (no comparable hours, or a JobBOSS exclusion).",
