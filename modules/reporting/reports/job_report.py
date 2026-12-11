@@ -173,4 +173,7 @@ JOB_REPORT = ReportDefinition(
     uses_customer_filter=True,
     uses_exclude_assemblies=True,
     row_highlight=_row_highlight,
+    job_number_column='job',
+    drawing_column='drawing',
+    customer_facing_hidden_columns=('classification', 'customer', 'shipping_instructions'),
 )
