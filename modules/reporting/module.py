@@ -1882,6 +1882,21 @@ class ReportingModule(BaseModule):
         customer_words = _WORD_RE.findall(customer)
         alias_target = self._load_customer_aliases().get(customer.strip().upper())
         alias_target_normalized = alias_target.strip().casefold() if alias_target else None
+
+        # Collect entries from BOTH roots before matching, then apply the
+        # alias/exact/unique-prefix precedence across the combined set --
+        # not per root. (CodeRabbit, PR #357) The old per-root loop
+        # returned on whichever root it checked first (standard, then ITAR)
+        # as soon as THAT root alone produced any match, even a low-
+        # confidence prefix guess -- so a standard-root abbreviation
+        # candidate could win over a higher-confidence alias/exact match
+        # that only exists in the ITAR root. It also let two different
+        # single-candidate prefix matches (one per root) each pass their
+        # own root's "exactly one candidate" uniqueness check, when
+        # combined across both roots the customer value is genuinely
+        # ambiguous between two different real folders -- exactly the case
+        # this heuristic exists to refuse (see this method's own docstring).
+        all_entries: list[tuple[str, str]] = []  # (entry_name, cf_dir)
         for is_itar in (False, True):
             _blueprints_dir, cf_dir = self.app_context.get_directories(is_itar)
             if not cf_dir or not os.path.isdir(cf_dir):
@@ -1890,29 +1905,34 @@ class ReportingModule(BaseModule):
                 entries = [e for e in os.listdir(cf_dir) if os.path.isdir(os.path.join(cf_dir, e))]
             except OSError:
                 continue
+            all_entries.extend((e, cf_dir) for e in entries)
 
-            match = None
-            if alias_target_normalized:
-                match = next((e for e in entries if e.strip().casefold() == alias_target_normalized), None)
-            if match is None:
-                match = next((e for e in entries if e.strip().casefold() == normalized_target), None)
-            if match is None:
-                candidates = [e for e in entries if _is_customer_word_prefix_match(customer_words, e)]
-                if len(candidates) == 1:
-                    match = candidates[0]
-            if match is None:
-                continue
+        match = None
+        match_cf_dir = None
+        if alias_target_normalized:
+            found = next(((e, d) for e, d in all_entries if e.strip().casefold() == alias_target_normalized), None)
+            if found:
+                match, match_cf_dir = found
+        if match is None:
+            found = next(((e, d) for e, d in all_entries if e.strip().casefold() == normalized_target), None)
+            if found:
+                match, match_cf_dir = found
+        if match is None:
+            candidates = [(e, d) for e, d in all_entries if _is_customer_word_prefix_match(customer_words, e)]
+            if len(candidates) == 1:
+                match, match_cf_dir = candidates[0]
+        if match is None:
+            return None
 
-            reports_dir = os.path.join(cf_dir, match, 'Reports')
-            try:
-                os.makedirs(reports_dir, exist_ok=True)
-            except OSError as exc:
-                self.log_message(
-                    f"Reporting: couldn't create Reports folder for {customer} ({type(exc).__name__})"
-                )
-                return None
-            return reports_dir
-        return None
+        reports_dir = os.path.join(match_cf_dir, match, 'Reports')
+        try:
+            os.makedirs(reports_dir, exist_ok=True)
+        except OSError as exc:
+            self.log_message(
+                f"Reporting: couldn't create Reports folder for {customer} ({type(exc).__name__})"
+            )
+            return None
+        return reports_dir
 
     def cleanup(self):
         """Cleanup resources.

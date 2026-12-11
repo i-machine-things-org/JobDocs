@@ -286,6 +286,51 @@ def test_customer_reports_dir_finds_itar_customer_folder(tmp_path):
     assert reports_dir == str(itar_root / 'Acme' / 'Reports')
 
 
+def test_customer_reports_dir_prefers_itar_alias_over_standard_root_abbreviation(tmp_path, _isolated_alias_config_dir):
+    """Regression guard (CodeRabbit, PR #357): matching used to run per root
+    in order (standard, then ITAR), returning on the FIRST root that
+    produced any match at all -- so a mere word-prefix abbreviation guess
+    in the standard root could win over a confirmed alias that only exists
+    in the ITAR root, checked second. Candidates must be collected from
+    both roots before alias/exact/prefix precedence is applied.
+    """
+    cf_root = tmp_path / 'customer_files'
+    itar_root = tmp_path / 'itar_customer_files'
+    # A decoy in the standard root that the word-prefix heuristic alone
+    # would happily match (and, under the old per-root loop, would win
+    # immediately since the standard root is checked first).
+    (cf_root / 'Oldcorp Fabrication').mkdir(parents=True)
+    (itar_root / 'Newline Industries Inc').mkdir(parents=True)
+    (_isolated_alias_config_dir / 'customer_aliases.json').write_text(
+        json.dumps({'OLDCORP': 'Newline Industries Inc'}), encoding='utf-8',
+    )
+
+    mod = ReportingModule()
+    mod.initialize(_make_app_context(tmp_path, cf_root, itar_root))
+
+    reports_dir = mod._customer_reports_dir('OLDCORP')
+    assert reports_dir == str(itar_root / 'Newline Industries Inc' / 'Reports')
+
+
+def test_customer_reports_dir_refuses_ambiguous_abbreviation_across_both_roots(tmp_path):
+    """Regression guard (CodeRabbit, PR #357): the word-prefix heuristic's
+    "exactly one candidate" uniqueness check used to run per root
+    separately -- so one candidate in the standard root and a different
+    one in the ITAR root could each pass their own root's check, when the
+    customer value is genuinely ambiguous once both roots are considered
+    together. Must refuse to guess, same as the single-root ambiguous case.
+    """
+    cf_root = tmp_path / 'customer_files'
+    itar_root = tmp_path / 'itar_customer_files'
+    (cf_root / 'ABC Corporation').mkdir(parents=True)
+    (itar_root / 'ABC Industries').mkdir(parents=True)
+
+    mod = ReportingModule()
+    mod.initialize(_make_app_context(tmp_path, cf_root, itar_root))
+
+    assert mod._customer_reports_dir('ABC') is None
+
+
 def test_customer_reports_dir_returns_none_when_customer_folder_missing(tmp_path):
     cf_root = tmp_path / 'customer_files'
     cf_root.mkdir()
