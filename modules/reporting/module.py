@@ -21,7 +21,7 @@ import sqlite3
 import tempfile
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 from PyQt6.QtCore import QDate, QThread, pyqtSignal, QObject, QEvent, Qt, QTimer, QUrl
 from PyQt6.QtGui import QColor, QDesktopServices
 from PyQt6.QtWidgets import (
@@ -1950,6 +1950,61 @@ class ReportingModule(BaseModule):
         # _customer_reports_dir() on alias_target.strip().
         return {key: value for key, value in aliases.items() if isinstance(value, str)}
 
+    def _customer_folder_entries(self) -> List[Tuple[str, str]]:
+        """(folder_name, cf_dir) for every customer folder directly under
+        customer_files_dir and itar_customer_files_dir -- the candidate set
+        _customer_folder_candidates() matches a JobBOSS customer value
+        against. Listed once per export, not once per row.
+        """
+        entries: List[Tuple[str, str]] = []
+        for is_itar in (False, True):
+            _blueprints_dir, cf_dir = self.app_context.get_directories(is_itar)
+            if not cf_dir or not os.path.isdir(cf_dir):
+                continue
+            try:
+                names = [e for e in os.listdir(cf_dir) if os.path.isdir(os.path.join(cf_dir, e))]
+            except OSError:
+                continue
+            entries.extend((e, cf_dir) for e in names)
+        return entries
+
+    def _customer_folder_candidates(
+        self, customer: str, entries: Optional[List[Tuple[str, str]]] = None,
+        aliases: Optional[Dict[str, str]] = None,
+    ) -> List[Tuple[str, str]]:
+        """Every (folder_name, cf_dir) the JobBOSS customer value matches at
+        the most confident level that matches anything at all, across BOTH
+        roots together: a confirmed alias, then a case/whitespace-
+        insensitive exact match, then a word-prefix abbreviation -- the
+        last only when every candidate is the same folder name, so a short
+        value that could abbreviate two different customers stays
+        unresolved. See _customer_reports_dir() for why each level exists.
+
+        More than one entry back means the same name sits under both roots
+        (or twice on a case-sensitive filesystem): one customer for naming
+        purposes, but no single folder. Pass entries/aliases when resolving
+        many values in a row, so the roots and alias file are read once.
+        """
+        if entries is None:
+            entries = self._customer_folder_entries()
+        if aliases is None:
+            aliases = self._load_customer_aliases()
+        alias_target = aliases.get(customer.strip().upper())
+        alias_target_normalized = alias_target.strip().casefold() if alias_target else None
+        if alias_target_normalized:
+            found = [(e, d) for e, d in entries if e.strip().casefold() == alias_target_normalized]
+            if found:
+                return found
+        normalized_target = customer.strip().casefold()
+        found = [(e, d) for e, d in entries if e.strip().casefold() == normalized_target]
+        if found:
+            return found
+        customer_words = _WORD_RE.findall(customer)
+        found = [(e, d) for e, d in entries if _is_customer_word_prefix_match(customer_words, e)]
+        if len({e.strip().casefold() for e, _d in found}) == 1:
+            return found
+        return []
+
     def _customer_reports_dir(self, customer: str) -> Optional[str]:
         """The customer's own "Reports" subfolder under customer_files_dir
         (or itar_customer_files_dir), for defaulting a customer-facing
@@ -1988,51 +2043,15 @@ class ReportingModule(BaseModule):
         path-containment check needed the way joining raw free text
         directly would require.
         """
-        normalized_target = customer.strip().casefold()
-        customer_words = _WORD_RE.findall(customer)
-        alias_target = self._load_customer_aliases().get(customer.strip().upper())
-        alias_target_normalized = alias_target.strip().casefold() if alias_target else None
-
-        # Collect entries from BOTH roots before matching, then apply the
-        # alias/exact/unique-prefix precedence across the combined set --
-        # not per root. (CodeRabbit, PR #357) The old per-root loop
-        # returned on whichever root it checked first (standard, then ITAR)
-        # as soon as THAT root alone produced any match, even a low-
-        # confidence prefix guess -- so a standard-root abbreviation
-        # candidate could win over a higher-confidence alias/exact match
-        # that only exists in the ITAR root. It also let two different
-        # single-candidate prefix matches (one per root) each pass their
-        # own root's "exactly one candidate" uniqueness check, when
-        # combined across both roots the customer value is genuinely
-        # ambiguous between two different real folders -- exactly the case
-        # this heuristic exists to refuse (see this method's own docstring).
-        all_entries: list[tuple[str, str]] = []  # (entry_name, cf_dir)
-        for is_itar in (False, True):
-            _blueprints_dir, cf_dir = self.app_context.get_directories(is_itar)
-            if not cf_dir or not os.path.isdir(cf_dir):
-                continue
-            try:
-                entries = [e for e in os.listdir(cf_dir) if os.path.isdir(os.path.join(cf_dir, e))]
-            except OSError:
-                continue
-            all_entries.extend((e, cf_dir) for e in entries)
-
-        match = None
-        match_cf_dir = None
-        if alias_target_normalized:
-            found = next(((e, d) for e, d in all_entries if e.strip().casefold() == alias_target_normalized), None)
-            if found:
-                match, match_cf_dir = found
-        if match is None:
-            found = next(((e, d) for e, d in all_entries if e.strip().casefold() == normalized_target), None)
-            if found:
-                match, match_cf_dir = found
-        if match is None:
-            candidates = [(e, d) for e, d in all_entries if _is_customer_word_prefix_match(customer_words, e)]
-            if len(candidates) == 1:
-                match, match_cf_dir = candidates[0]
-        if match is None:
+        candidates = self._customer_folder_candidates(customer)
+        if len(candidates) != 1:
+            # Nothing matched, or two real folders matched at the same
+            # confidence -- e.g. an "Acme" under both the standard and the
+            # ITAR root (CodeRabbit, PR #360). A report row carries no ITAR
+            # flag to choose between them, and listing order must not
+            # choose either, so leave the Save dialog at its normal location.
             return None
+        match, match_cf_dir = candidates[0]
 
         reports_dir = os.path.join(match_cf_dir, match, 'Reports')
         try:

@@ -360,6 +360,57 @@ def test_customer_reports_dir_refuses_ambiguous_abbreviation_across_both_roots(t
     assert mod._customer_reports_dir('ABC') is None
 
 
+def test_customer_reports_dir_refuses_to_pick_a_root_when_both_have_the_customer(tmp_path):
+    """CodeRabbit, PR #360: an "Acme" folder under both the standard and the
+    ITAR root is two real folders, and a report row has no ITAR flag to
+    choose between them. Listing order used to pick the standard root,
+    which could file an ITAR customer's report in the standard tree.
+    """
+    cf_root = tmp_path / 'customer_files'
+    itar_root = tmp_path / 'itar_customer_files'
+    (cf_root / 'Acme').mkdir(parents=True)
+    (itar_root / 'Acme').mkdir(parents=True)
+
+    mod = ReportingModule()
+    mod.initialize(_make_app_context(tmp_path, cf_root, itar_root))
+
+    assert mod._customer_reports_dir('Acme') is None
+    assert not (cf_root / 'Acme' / 'Reports').exists()
+    assert not (itar_root / 'Acme' / 'Reports').exists()
+
+
+def test_customer_reports_dir_refuses_an_alias_whose_target_exists_under_both_roots(
+        tmp_path, _isolated_alias_config_dir):
+    cf_root = tmp_path / 'customer_files'
+    itar_root = tmp_path / 'itar_customer_files'
+    (cf_root / 'Newline Industries Inc').mkdir(parents=True)
+    (itar_root / 'Newline Industries Inc').mkdir(parents=True)
+    (_isolated_alias_config_dir / 'customer_aliases.json').write_text(
+        json.dumps({'OLDCORP': 'Newline Industries Inc'}), encoding='utf-8',
+    )
+
+    mod = ReportingModule()
+    mod.initialize(_make_app_context(tmp_path, cf_root, itar_root))
+
+    assert mod._customer_reports_dir('OLDCORP') is None
+
+
+def test_customer_folder_candidates_returns_both_roots_for_one_customer_name(tmp_path):
+    # Same name under both roots: one customer for naming (drawing/job
+    # lookups key off the folder name), but not one folder to save into.
+    cf_root = tmp_path / 'customer_files'
+    itar_root = tmp_path / 'itar_customer_files'
+    (cf_root / 'Fabco Systems LLC').mkdir(parents=True)
+    (itar_root / 'Fabco Systems LLC').mkdir(parents=True)
+
+    mod = ReportingModule()
+    mod.initialize(_make_app_context(tmp_path, cf_root, itar_root))
+
+    candidates = mod._customer_folder_candidates('FABCO SYS')
+    assert sorted(d for _e, d in candidates) == sorted([str(cf_root), str(itar_root)])
+    assert {e for e, _d in candidates} == {'Fabco Systems LLC'}
+
+
 def test_customer_reports_dir_returns_none_when_customer_folder_missing(tmp_path):
     cf_root = tmp_path / 'customer_files'
     cf_root.mkdir()
