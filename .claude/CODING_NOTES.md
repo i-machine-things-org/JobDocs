@@ -105,6 +105,7 @@
 - **QTextDocument rich text collapses a raw line feed into a space.** (CodeRabbit, PR #360) Multi-line cells in the PDF export ran together. HTML-escape first, then replace `\n` with `<br/>` so the break is markup, not escaped text.
 - **Every path that starts a new search must bump the staleness epoch, not just the one that starts the fetch.** (CodeRabbit, PR #360) Unchecking Active Jobs Only and pressing Enter ran an unfiltered search, then the old fetch landed and replaced it with filtered results.
 - **A status line's count must come from what's displayed, not from the producer's tally, once a consumer-side filter can drop results.** (CodeRabbit, PR #360) SearchWorker counted every emitted result, so Active Jobs Only showed one row but "Found 2 result(s)".
+- **An async callback should act on the input that was validated, not re-read the widget.** (CodeRabbit, PR #360) The active-jobs callback re-read the search box, so erasing it mid-fetch skipped the 2-character check and ran a wildcard search. Pass the validated value through.
 
 ## Search / SQLite Index (JobDocs)
 

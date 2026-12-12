@@ -570,7 +570,7 @@ class TestPerformSearchActiveJobsGating:
         module.perform_search()
 
         assert module._active_job_filter is None
-        module._execute_search.assert_called_once()
+        module._execute_search.assert_called_once_with('acme')
 
     def test_unchecked_search_invalidates_an_active_only_fetch_still_in_flight(self):
         # CodeRabbit, PR #360: start an active-only search, uncheck the box,
@@ -583,10 +583,28 @@ class TestPerformSearchActiveJobsGating:
 
         module.perform_search()
         module._execute_search.reset_mock()
-        module._on_active_jobs_fetched({'1001'}, stale_epoch)
+        module._on_active_jobs_fetched({'1001'}, stale_epoch, 'acme')
 
         assert module._active_job_filter is None
         module._execute_search.assert_not_called()
+
+    def test_fetch_callback_runs_the_submitted_term_not_the_current_box_text(self):
+        # CodeRabbit, PR #360: perform_search() validates the term before
+        # the async fetch; erasing the box while it runs must not turn the
+        # callback into an empty-term (wildcard) search.
+        module = _make_module_for_perform_search()
+        module.search_active_only_check.isChecked.return_value = True
+        mock_worker_cls = MagicMock()
+        real_db_integration = SearchModule.perform_search.__globals__['db_integration']
+        with patch.object(real_db_integration, 'is_configured', return_value=True), \
+                patch.dict(SearchModule._start_active_jobs_fetch.__globals__, {'ActiveJobsWorker': mock_worker_cls}):
+            module.perform_search()
+
+        module.search_edit.text.return_value = ''  # user erased the box mid-fetch
+        delivered = mock_worker_cls.return_value.finished_ok.connect.call_args[0][0]
+        delivered({'1001'})
+
+        module._execute_search.assert_called_once_with('acme')
 
     def test_checkbox_checked_but_db_not_configured_shows_error_and_does_not_search(self):
         module = _make_module_for_perform_search()
@@ -653,7 +671,7 @@ class TestActiveJobsWorkerIsNeverWiredToDeleteLater:
         mock_worker_cls = MagicMock()
 
         with patch.dict(SearchModule._start_active_jobs_fetch.__globals__, {'ActiveJobsWorker': mock_worker_cls}):
-            module._start_active_jobs_fetch()
+            module._start_active_jobs_fetch('acme')
 
         mock_worker_cls.return_value.finished.connect.assert_not_called()
 
@@ -677,7 +695,7 @@ class TestActiveJobsEpochInvalidatesStaleDeliveries:
         module = self._module()
         module._active_jobs_epoch = 2
 
-        module._on_active_jobs_fetched({'1001'}, 1)
+        module._on_active_jobs_fetched({'1001'}, 1, 'acme')
 
         assert module._active_job_filter is None
         module._execute_search.assert_not_called()
@@ -686,10 +704,10 @@ class TestActiveJobsEpochInvalidatesStaleDeliveries:
         module = self._module()
         module._active_jobs_epoch = 2
 
-        module._on_active_jobs_fetched({'1001'}, 2)
+        module._on_active_jobs_fetched({'1001'}, 2, 'acme')
 
         assert module._active_job_filter == {'1001'}
-        module._execute_search.assert_called_once()
+        module._execute_search.assert_called_once_with('acme')
 
     def test_stale_error_delivery_is_dropped(self):
         module = self._module()
@@ -740,7 +758,7 @@ class TestClearSearchAndCleanupHandleActiveJobsWorker:
         module._execute_search = MagicMock()
 
         module.clear_search()
-        module._on_active_jobs_fetched({'1001'}, 3)
+        module._on_active_jobs_fetched({'1001'}, 3, 'acme')
 
         assert module._active_jobs_epoch == 4
         assert module._active_job_filter is None

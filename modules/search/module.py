@@ -986,7 +986,7 @@ class SearchModule(BaseModule):
                     "Settings > Advanced Settings."
                 )
                 return
-            self._start_active_jobs_fetch()
+            self._start_active_jobs_fetch(search_term)
             return
 
         # An active-only fetch from before the checkbox was unchecked may
@@ -996,7 +996,7 @@ class SearchModule(BaseModule):
         # (CodeRabbit, PR #360).
         self._active_jobs_epoch += 1
         self._active_job_filter = None
-        self._execute_search()
+        self._execute_search(search_term)
 
     def _jobboss_settings(self) -> dict:
         """Collect the non-secret JobBOSS DB connection settings for the
@@ -1013,9 +1013,14 @@ class SearchModule(BaseModule):
             'jobboss_db_user': self.app_context.get_setting('jobboss_db_user', ''),
         }
 
-    def _start_active_jobs_fetch(self):
+    def _start_active_jobs_fetch(self, search_term: str):
         """Fetch JobBOSS's current Active job numbers on a background thread,
         then run the real search once they're in (_on_active_jobs_fetched).
+        search_term is the term perform_search() already validated; it rides
+        along to the callback so the search runs on what was submitted, not
+        on whatever the box holds when the fetch lands (CodeRabbit, PR #360:
+        erasing it mid-fetch used to bypass the 2-character check and run a
+        wildcard search).
         No cancel button here -- a single SELECT normally returns quickly,
         and pytds gives no mid-query interrupt hook to cancel cooperatively
         even if it didn't (same constraint as every other worker in this
@@ -1038,20 +1043,20 @@ class SearchModule(BaseModule):
         epoch = self._active_jobs_epoch
         self._active_jobs_worker = ActiveJobsWorker(self._jobboss_settings())
         self._active_jobs_worker.finished_ok.connect(
-            lambda job_numbers, e=epoch: self._on_active_jobs_fetched(job_numbers, e)
+            lambda job_numbers, e=epoch, t=search_term: self._on_active_jobs_fetched(job_numbers, e, t)
         )
         self._active_jobs_worker.error.connect(
             lambda msg, e=epoch: self._on_active_jobs_error(msg, e)
         )
         self._active_jobs_worker.start()
 
-    def _on_active_jobs_fetched(self, job_numbers: set, epoch: int):
+    def _on_active_jobs_fetched(self, job_numbers: set, epoch: int, search_term: str):
         """Slot for ActiveJobsWorker.finished_ok -- ignores a delivery already
         superseded by a newer search or a clear (see _active_jobs_epoch)."""
         if epoch != self._active_jobs_epoch:
             return
         self._active_job_filter = job_numbers
-        self._execute_search()
+        self._execute_search(search_term)
 
     def _on_active_jobs_error(self, message: str, epoch: int):
         """Slot for ActiveJobsWorker.error -- same staleness guard as
@@ -1062,7 +1067,7 @@ class SearchModule(BaseModule):
         self.search_status_label.setText("")
         self.show_error("Active Jobs Only", message)
 
-    def _execute_search(self):
+    def _execute_search(self, search_term: str):
         """Perform search — uses SQLite index when available, filesystem walk
         as fallback. self._active_job_filter (None = off) is applied inside
         _search_from_index() and _on_result_found().
@@ -1073,7 +1078,6 @@ class SearchModule(BaseModule):
         it at all -- nothing else would re-enable it in that case.
         """
         self.search_btn.setEnabled(True)
-        search_term = self.search_edit.text().strip().lower()
 
         self.search_table.setRowCount(0)
         self.search_results.clear()
