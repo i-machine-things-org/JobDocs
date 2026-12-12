@@ -1841,10 +1841,21 @@ class ReportingModule(BaseModule):
             return results
 
         terms = [(d or '').strip() for d in drawings]
-        customer_values = (
+        raw_customers = (
             [(c or '').strip() for c in customers] if customers is not None else [''] * row_count
         )
-        unique_pairs = {(customer_values[i], terms[i]) for i in range(row_count) if terms[i]}
+        # The confirmed folder name first, then the raw JobBOSS value: the
+        # blueprints tree can still have a folder named exactly like the
+        # JobBOSS value even when the customer-files folder resolves to a
+        # different (aliased/abbreviated) name. Both identify the row's own
+        # customer, so neither can link another customer's drawing.
+        folder_customers = self._index_customer_names(raw_customers) if customers is not None else raw_customers
+        lookup_customers = [
+            (folder_customers[i],) if folder_customers[i] == raw_customers[i]
+            else (folder_customers[i], raw_customers[i])
+            for i in range(row_count)
+        ]
+        unique_pairs = {(c, terms[i]) for i in range(row_count) if terms[i] for c in lookup_customers[i]}
         if not unique_pairs:
             return results
 
@@ -1855,9 +1866,10 @@ class ReportingModule(BaseModule):
             found = {}
 
         def _indexed_path(i: int) -> Optional[str]:
-            match = found.get((customer_values[i], terms[i]))
-            if match and os.path.isfile(match['path']):
-                return match['path']
+            for customer in lookup_customers[i]:
+                match = found.get((customer, terms[i]))
+                if match and os.path.isfile(match['path']):
+                    return match['path']
             return None
 
         # Only rows whose indexed match is missing or stale (deleted since
@@ -2004,6 +2016,28 @@ class ReportingModule(BaseModule):
         if len({e.strip().casefold() for e, _d in found}) == 1:
             return found
         return []
+
+    def _index_customer_names(self, customers: List[str]) -> List[str]:
+        """Per row, the customer folder name the search index files that
+        row's JobBOSS customer value under -- the confirmed folder from
+        _customer_folder_candidates() (alias, exact, or unique
+        abbreviation), or the stripped raw value when nothing resolves.
+        The index stores real folder names (jobs.customer/bp_files.customer)
+        and compares them exactly, so a raw value like "FABCO SYS" would
+        never match "Fabco Systems LLC" (CodeRabbit, PR #360). Resolved
+        once per distinct value.
+        """
+        entries = self._customer_folder_entries()
+        aliases = self._load_customer_aliases()
+        resolved: Dict[str, str] = {}
+        names = []
+        for raw in customers:
+            value = (raw or '').strip()
+            if value not in resolved:
+                candidates = self._customer_folder_candidates(value, entries, aliases) if value else []
+                resolved[value] = candidates[0][0] if candidates else value
+            names.append(resolved[value])
+        return names
 
     def _customer_reports_dir(self, customer: str) -> Optional[str]:
         """The customer's own "Reports" subfolder under customer_files_dir

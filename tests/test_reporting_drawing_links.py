@@ -13,6 +13,7 @@ directly via sqlite (same as tests/test_search_index.py's _insert_bp_file),
 since SearchIndex has no incremental add_bp_file() to call instead.
 """
 
+import json
 import os
 import sqlite3
 
@@ -23,7 +24,21 @@ pytest.importorskip("PyQt6")
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from core.app_context import AppContext  # noqa: E402
+from modules.reporting import module as reporting_module  # noqa: E402
 from modules.reporting.module import ReportingModule  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _isolated_alias_config_dir(tmp_path, monkeypatch):
+    """Drawing lookups resolve each row's customer through
+    customer_aliases.json under get_config_dir() -- point that at an empty
+    per-test dir so the real machine's aliases never leak in. Returns the
+    dir so a test can write its own aliases file.
+    """
+    config_dir = tmp_path / '_aliases_config'
+    config_dir.mkdir()
+    monkeypatch.setattr(reporting_module, 'get_config_dir', lambda: config_dir)
+    return config_dir
 
 
 def _make_app_context(tmp_path, cf_root, bp_root=None):
@@ -307,5 +322,73 @@ def test_cross_customer_match_is_refused(tmp_path):
 
     mod = _make_module(ctx)
     result = mod._resolve_drawing_links(['30309'], ['DWG-A'])
+
+    assert result == [None]
+
+
+def test_confirmed_alias_scopes_the_lookup_to_the_real_folder_name(tmp_path, _isolated_alias_config_dir):
+    """CodeRabbit, PR #360: the index stores the real folder name and
+    compares it exactly, so scoping by the raw JobBOSS value ("FABCO SYS")
+    missed a drawing filed under the confirmed folder "Fabco Systems LLC".
+    """
+    cf_root = tmp_path / 'customer_files'
+    (cf_root / 'Fabco Systems LLC').mkdir(parents=True)
+    bp_root = tmp_path / 'blueprints'
+    drawing_dir = bp_root / 'Fabco Systems LLC'
+    drawing_dir.mkdir(parents=True)
+    (drawing_dir / 'DWG-A.pdf').write_bytes(b'%PDF-1.4 fake')
+    (_isolated_alias_config_dir / 'customer_aliases.json').write_text(
+        json.dumps({'FABCO SYS': 'Fabco Systems LLC'}), encoding='utf-8',
+    )
+
+    ctx = _make_app_context(tmp_path, cf_root, bp_root)
+    _insert_bp_file(ctx.get_search_index(), filename='DWG-A.pdf', dir_path=str(drawing_dir),
+                    customer='Fabco Systems LLC')
+
+    mod = _make_module(ctx)
+    result = mod._resolve_drawing_links(['10001'], ['DWG-A'], ['FABCO SYS'])
+
+    assert result == [(drawing_dir / 'DWG-A.pdf').as_uri()]
+
+
+def test_raw_customer_value_still_matches_a_blueprint_folder_named_like_it(tmp_path, _isolated_alias_config_dir):
+    # The customer-files folder resolves to the aliased name, but the
+    # blueprints tree kept a folder named exactly like the JobBOSS value --
+    # that match must survive the alias resolution above.
+    cf_root = tmp_path / 'customer_files'
+    (cf_root / 'Fabco Systems LLC').mkdir(parents=True)
+    bp_root = tmp_path / 'blueprints'
+    drawing_dir = bp_root / 'FABCO SYS'
+    drawing_dir.mkdir(parents=True)
+    (drawing_dir / 'DWG-A.pdf').write_bytes(b'%PDF-1.4 fake')
+    (_isolated_alias_config_dir / 'customer_aliases.json').write_text(
+        json.dumps({'FABCO SYS': 'Fabco Systems LLC'}), encoding='utf-8',
+    )
+
+    ctx = _make_app_context(tmp_path, cf_root, bp_root)
+    _insert_bp_file(ctx.get_search_index(), filename='DWG-A.pdf', dir_path=str(drawing_dir), customer='FABCO SYS')
+
+    mod = _make_module(ctx)
+    result = mod._resolve_drawing_links(['10001'], ['DWG-A'], ['FABCO SYS'])
+
+    assert result == [(drawing_dir / 'DWG-A.pdf').as_uri()]
+
+
+def test_resolved_customer_name_never_links_another_customers_drawing(tmp_path, _isolated_alias_config_dir):
+    cf_root = tmp_path / 'customer_files'
+    (cf_root / 'Fabco Systems LLC').mkdir(parents=True)
+    bp_root = tmp_path / 'blueprints'
+    beta_dir = bp_root / 'Beta'
+    beta_dir.mkdir(parents=True)
+    (beta_dir / 'DWG-A.pdf').write_bytes(b'%PDF-1.4 beta copy')
+    (_isolated_alias_config_dir / 'customer_aliases.json').write_text(
+        json.dumps({'FABCO SYS': 'Fabco Systems LLC'}), encoding='utf-8',
+    )
+
+    ctx = _make_app_context(tmp_path, cf_root, bp_root)
+    _insert_bp_file(ctx.get_search_index(), filename='DWG-A.pdf', dir_path=str(beta_dir), customer='Beta')
+
+    mod = _make_module(ctx)
+    result = mod._resolve_drawing_links(['10001'], ['DWG-A'], ['FABCO SYS'])
 
     assert result == [None]
