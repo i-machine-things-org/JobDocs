@@ -572,6 +572,22 @@ class TestPerformSearchActiveJobsGating:
         assert module._active_job_filter is None
         module._execute_search.assert_called_once()
 
+    def test_unchecked_search_invalidates_an_active_only_fetch_still_in_flight(self):
+        # CodeRabbit, PR #360: start an active-only search, uncheck the box,
+        # press Enter before the fetch lands -- the late delivery must not
+        # replace the unfiltered results with filtered ones.
+        module = _make_module_for_perform_search()
+        module._active_jobs_epoch = 5
+        stale_epoch = module._active_jobs_epoch  # what the in-flight fetch captured
+        module.search_active_only_check.isChecked.return_value = False
+
+        module.perform_search()
+        module._execute_search.reset_mock()
+        module._on_active_jobs_fetched({'1001'}, stale_epoch)
+
+        assert module._active_job_filter is None
+        module._execute_search.assert_not_called()
+
     def test_checkbox_checked_but_db_not_configured_shows_error_and_does_not_search(self):
         module = _make_module_for_perform_search()
         module.search_active_only_check.isChecked.return_value = True

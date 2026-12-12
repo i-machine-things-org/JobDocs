@@ -989,6 +989,12 @@ class SearchModule(BaseModule):
             self._start_active_jobs_fetch()
             return
 
+        # An active-only fetch from before the checkbox was unchecked may
+        # still be in flight (Enter still reaches here while search_btn is
+        # disabled). Bump the epoch so its callback drops the delivery
+        # instead of replacing these unfiltered results with filtered ones
+        # (CodeRabbit, PR #360).
+        self._active_jobs_epoch += 1
         self._active_job_filter = None
         self._execute_search()
 
