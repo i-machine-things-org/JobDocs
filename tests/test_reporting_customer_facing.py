@@ -742,3 +742,68 @@ def test_customer_facing_toggle_twice_on_still_restores_the_original_choice():
     _toggle_customer_facing(mod, False)
 
     assert mod.exclude_assemblies_check.isChecked() is False
+
+
+def test_export_report_abandons_export_when_a_new_report_lands_during_the_save_dialog(qapp, tmp_path, monkeypatch):
+    """CodeRabbit, PR #360: a report started before Export was clicked can
+    finish while the (modal, event-loop-running) Save dialog is open. The
+    path was proposed from customer-facing report A (JD-Acme-..., Acme's
+    folder); the rows now in report_table belong to the new report. Writing
+    them to A's path could put an internal report in a customer's folder,
+    so the export must be abandoned instead.
+    """
+    cf_root = tmp_path / 'customer_files'
+    (cf_root / 'Acme').mkdir(parents=True)
+
+    report_def = REPORTS['Job Report']
+    mod = ReportingModule()
+    mod.initialize(_make_app_context(tmp_path, cf_root))
+    mod._last_report_type = 'Job Report'
+    mod._last_customer_facing = True
+    mod._last_filters = {'customers': ['Acme']}
+    _populate_report_table(mod, report_def)
+    mod.generate_report_btn = _FakeButton()
+    mod.report_status_label = _FakeLabel()
+
+    _mock_export_dialog(monkeypatch, 'xlsx', 'disk')
+
+    def fake_save(*_args, **_kwargs):
+        # The earlier internal (not customer-facing, all customers) report
+        # completes while the dialog is up.
+        mod._on_report_rows([{key: 'new' for key in report_def.columns}], 'Job Report', {}, False, False)
+        return (str(tmp_path / 'chosen.xlsx'), '')
+
+    monkeypatch.setattr(QFileDialog, 'getSaveFileName', staticmethod(fake_save))
+    written = []
+    monkeypatch.setattr(mod, '_export_xlsx', lambda path: written.append(path))
+    errors = []
+    monkeypatch.setattr(mod, 'show_error', lambda title, _msg: errors.append(title))
+
+    mod.export_report()
+
+    assert written == []
+    assert errors == ["Report Changed"]
+
+
+def test_export_report_writes_when_no_report_lands_during_the_dialogs(qapp, tmp_path, monkeypatch):
+    cf_root = tmp_path / 'customer_files'
+    (cf_root / 'Acme').mkdir(parents=True)
+
+    report_def = REPORTS['Job Report']
+    mod = ReportingModule()
+    mod.initialize(_make_app_context(tmp_path, cf_root))
+    mod._last_report_type = 'Job Report'
+    mod._last_customer_facing = True
+    mod._last_filters = {'customers': ['Acme']}
+    _populate_report_table(mod, report_def)
+
+    _mock_export_dialog(monkeypatch, 'xlsx', 'disk')
+    monkeypatch.setattr(
+        QFileDialog, 'getSaveFileName', staticmethod(lambda *_a, **_k: (str(tmp_path / 'chosen.xlsx'), '')))
+    written = []
+    monkeypatch.setattr(mod, '_export_xlsx', lambda path: written.append(path))
+    monkeypatch.setattr(mod, 'show_info', lambda *_a: None)
+
+    mod.export_report()
+
+    assert written == [str(tmp_path / 'chosen.xlsx')]

@@ -821,6 +821,10 @@ class ReportingModule(BaseModule):
         self._last_report_type = None
         self._last_filters = {}
         self._last_generated_at = None
+        # Bumped every time _on_report_rows() replaces report_table + the
+        # _last_* metadata, so export_report() can tell if a report finished
+        # while one of its modal dialogs was open.
+        self._report_revision = 0
 
     def get_name(self) -> str:
         return "Reports (Beta)"
@@ -1283,6 +1287,7 @@ class ReportingModule(BaseModule):
         self._last_filters = filters
         self._last_department_split = department_split
         self._last_customer_facing = customer_facing
+        self._report_revision += 1
 
         # report_type (the parameter, captured at generate_report() time),
         # not the live combo/field selection -- both can change while this
@@ -1439,6 +1444,15 @@ class ReportingModule(BaseModule):
             self.show_error("No Data", "Generate a report first before exporting")
             return
 
+        # Both dialogs below are modal and run Qt's event loop, so a report
+        # started earlier can finish while one is open and replace
+        # report_table + _last_* underneath this export. The file name and
+        # folder are picked from the report that was on screen when Export
+        # was clicked; writing a different report's rows to that path (e.g.
+        # an internal report into one customer's folder under a JD-<Customer>
+        # name) must never happen, so the export is abandoned instead.
+        revision_at_start = self._report_revision
+
         dialog = _ExportOptionsDialog(self._widget)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
@@ -1492,6 +1506,14 @@ class ReportingModule(BaseModule):
             stem, _, suffix = default_name.rpartition('.')
             temp_name = f"{stem}_{datetime.now().strftime('%H%M%S')}.{suffix}"
             file_path = str(Path(tempfile.gettempdir()) / temp_name)
+
+        if self._report_revision != revision_at_start:
+            self.show_error(
+                "Report Changed",
+                "A new report finished loading while the export dialog was open, so nothing was "
+                "exported. Check the report on screen, then export again.",
+            )
+            return
 
         try:
             getattr(self, self._EXPORT_METHODS_BY_FORMAT[fmt])(file_path)
