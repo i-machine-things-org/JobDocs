@@ -138,7 +138,7 @@ jobs:
 
           </details>
 
-          Per CLAUDE.md Rule 6, tagging still needs an explicit human go/no-go -- this issue is the trigger to start that review, not an automatic release. Close this once a release is cut (or once you've decided to skip this cycle).
+          Per CLAUDE.md Rule 6, tagging still needs an explicit human go/no-go -- this issue is the trigger to start that review, not an automatic release. Leave this open until the release is cut -- the next daily check closes it automatically once a newer release is published. Closing it by hand does not skip the cycle: while 14+ days and unreleased commits remain, the next daily run files a new one.
           EOF
           )"
 
