@@ -357,6 +357,35 @@ def test_run_adj_hrs_implements_the_real_equal_split_branch():
             in _OP_TOTALS_CTE)
 
 
+def _equal_split_is_only_preceded_by_exception_guards(case_sql):
+    """True if every WHEN ahead of the first equal-split branch leads with
+    one of the documented exceptions -- Make_Quantity = 1, FixedHrs, or the
+    completed-with-nothing-run guard. Any other condition up there could
+    take the row first and make the equal split unreachable.
+    """
+    clauses = case_sql.split("WHEN")[1:]
+    equal_split = next(i for i, c in enumerate(clauses) if "THEN op.Run_Est_Hrs / ot.Run_EmpCount" in c)
+    allowed = ("op.Make_Quantity = 1", "op.Run_Method = 'FixedHrs'", "op.Status = 'C' AND ot.Total_Run_Qty = 0")
+    conditions = [clause.split("THEN")[0].strip() for clause in clauses[:equal_split]]
+    return all(condition.startswith(allowed) for condition in conditions)
+
+
+def test_run_adj_hrs_equal_split_branch_is_not_shadowed():
+    # CodeRabbit, PR #360: the substring checks above still pass if a new
+    # unconditional proportional WHEN lands ahead of the equal split
+    # (branch order is first-match-wins -- see _RUN_ADJ_HRS_CASE's comment).
+    assert _equal_split_is_only_preceded_by_exception_guards(_RUN_ADJ_HRS_CASE)
+
+    shadowing = _RUN_ADJ_HRS_CASE.replace(
+        "WHEN op.Status = 'C' AND ot.Total_Run_Qty = 0",
+        "WHEN op.Status = 'C'\n             THEN op.Run_Est_Hrs * op.Run_Act_Hrs / ot.Total_Run_Act_Hrs\n"
+        "        WHEN op.Status = 'C' AND ot.Total_Run_Qty = 0",
+        1,
+    )
+    assert shadowing != _RUN_ADJ_HRS_CASE
+    assert not _equal_split_is_only_preceded_by_exception_guards(shadowing)
+
+
 def test_run_empcount_counts_run_contributors_not_every_contributor():
     # Regression guard for the Job 16865 counterexample in the module
     # docstring: Run_EmpCount must count employees with real Run hours in

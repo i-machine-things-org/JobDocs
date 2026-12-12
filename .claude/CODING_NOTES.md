@@ -197,6 +197,7 @@
 - **A modal dialog runs the event loop, so a background report can land while it's open.** (CodeRabbit, PR #360) Export picked a customer's path from report A, then wrote whatever report_table held after the Save dialog. Capture a revision before the dialogs; abandon the export if it changed.
 - **Scope index lookups by the confirmed customer folder name, not the raw JobBOSS value.** (CodeRabbit, PR #360) The index stores folder names and compares exactly, so "FABCO SYS" never matched "Fabco Systems LLC" even with a confirmed alias. Resolve via `_index_customer_names()` first.
 - **An exported formula explanation must cover every scoring branch a reader can hit.** (CodeRabbit, PR #360) The EE footer said in-progress ops get raw own hours or an equal split, but % complete and qty run scale the credit. Check the footer against each CASE branch.
+- **A first-match-wins SQL CASE needs a test on branch order, not just on which fragments are present.** (CodeRabbit, PR #360) Substring asserts still pass when a new unconditional WHEN shadows a later branch. Assert what may precede it.
 
 ## Real-Data Leak Prevention Tooling (JobDocs)
 
