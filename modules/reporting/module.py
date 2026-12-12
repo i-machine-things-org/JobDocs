@@ -1937,7 +1937,10 @@ class ReportingModule(BaseModule):
         try:
             with open(alias_file, 'r', encoding='utf-8') as f:
                 aliases = json.load(f)
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError) as exc:
+            # ValueError covers both json.JSONDecodeError and a file that
+            # isn't valid UTF-8 (UnicodeDecodeError) -- either way, carry on
+            # without aliases rather than failing the export.
             self.log_message(f"Reporting: couldn't read customer_aliases.json ({type(exc).__name__})")
             return {}
         return aliases if isinstance(aliases, dict) else {}

@@ -205,6 +205,14 @@ def test_load_customer_aliases_corrupt_file_returns_empty(tmp_path, _isolated_al
     assert mod._load_customer_aliases() == {}
 
 
+def test_load_customer_aliases_undecodable_file_returns_empty(tmp_path, _isolated_alias_config_dir):
+    # CodeRabbit, PR #360: invalid UTF-8 raises UnicodeDecodeError, not
+    # JSONDecodeError -- it must still fall back to "no aliases".
+    (_isolated_alias_config_dir / 'customer_aliases.json').write_bytes(b'{"ACME": "Acme \xff Inc"}')
+    mod = ReportingModule()
+    assert mod._load_customer_aliases() == {}
+
+
 def test_customer_reports_dir_prefers_alias_over_other_matching(tmp_path, _isolated_alias_config_dir):
     """A saved alias wins outright, even for a renamed/merged customer where
     the DB value and the real folder share no textual relationship at all
