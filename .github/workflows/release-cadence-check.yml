@@ -40,7 +40,10 @@ jobs:
 
           last_tag="$(git describe --tags --match 'v*' --abbrev=0 origin/master 2>/dev/null || true)"
           if [ -z "$last_tag" ]; then
-            last_tag_date="$(git log --reverse --format=%cI origin/master | head -1)"
+            # sed -n '1p' (not head -1): head exits after one line, and
+            # with pipefail the SIGPIPE that git log then gets on a long
+            # history fails the whole step (exit 141).
+            last_tag_date="$(git log --reverse --format=%cI origin/master | sed -n '1p')"
             range="origin/master"
             last_tag_label="the initial commit"
           else
