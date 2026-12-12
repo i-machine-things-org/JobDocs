@@ -1168,6 +1168,7 @@ class SearchModule(BaseModule):
         try:
             results = self._index.search_jobs(
                 term, search_customer, search_job, search_desc, search_drawing,
+                job_numbers=self._active_job_filter,
             )
             results += self._index.search_quotes(term, search_customer)
             if include_blueprints:

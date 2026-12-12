@@ -6,6 +6,7 @@ reads during background writes. Incremental updates only re-index directories
 whose mtime has changed since the last run.
 """
 
+import json
 import logging
 import os
 import re
@@ -14,7 +15,7 @@ import time
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 from shared.utils import is_reparse_point
 
@@ -1101,8 +1102,18 @@ class SearchIndex:
         search_job: bool = True,
         search_desc: bool = True,
         search_drawing: bool = True,
+        job_numbers: Optional[Iterable[str]] = None,
     ) -> List[Dict]:
-        """Search jobs table; returns up to _MAX_RESULTS results ordered by mtime."""
+        """Search jobs table; returns up to _MAX_RESULTS results ordered by mtime.
+
+        job_numbers, when given (the Search tab's Active Jobs Only set,
+        uppercased), restricts matches to those job numbers inside the
+        query itself, before LIMIT -- so the newest _MAX_RESULTS *eligible*
+        jobs come back. Filtering afterwards could leave nothing when the
+        limit was filled by newer jobs that aren't eligible (CodeRabbit,
+        PR #360). json_each() keeps the whole set as one bound parameter,
+        however many job numbers it holds.
+        """
         escaped = _escape_like(term)
         like = f'%{escaped}%'
         conditions, params = [], []
@@ -1120,9 +1131,13 @@ class SearchIndex:
             params.append(like)
         if not conditions:
             return []
+        job_number_filter = ''
+        if job_numbers is not None:
+            job_number_filter = "AND UPPER(TRIM(job_number)) IN (SELECT value FROM json_each(?)) "
+            params.append(json.dumps(sorted(job_numbers)))
 
         sql = (
-            f"SELECT * FROM jobs WHERE ({' OR '.join(conditions)}) "  # nosec B608  # noqa: S608
+            f"SELECT * FROM jobs WHERE ({' OR '.join(conditions)}) {job_number_filter}"  # nosec B608  # noqa: S608
             f"ORDER BY mtime DESC LIMIT {_MAX_RESULTS}"
         )
         with closing(self._connect(timeout=5.0)) as conn:

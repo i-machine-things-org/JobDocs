@@ -236,6 +236,43 @@ class TestFindJobsByNumbers:
         assert index.find_jobs_by_numbers([('Acme', ''), ('Acme', None)]) == {}
 
 
+class TestSearchJobsJobNumberFilter:
+    """CodeRabbit, PR #360: Active Jobs Only must be applied inside the
+    query, before LIMIT -- otherwise newer ineligible matches can fill the
+    limit and push every eligible job out."""
+
+    def _index_with_newer_inactive_matches(self, tmp_path, monkeypatch):
+        import core.search_index as search_index_module
+        monkeypatch.setattr(search_index_module, '_MAX_RESULTS', 2)
+        index = _make_index(tmp_path)
+        index.add_job('', 'Acme', '1001', 'Old active', [], 'C:/CF/Acme/1001', mtime=1.0)
+        index.add_job('', 'Acme', '1002', 'Newer', [], 'C:/CF/Acme/1002', mtime=2.0)
+        index.add_job('', 'Acme', '1003', 'Newest', [], 'C:/CF/Acme/1003', mtime=3.0)
+        return index
+
+    def test_eligible_job_older_than_the_limit_is_still_returned(self, tmp_path, monkeypatch):
+        index = self._index_with_newer_inactive_matches(tmp_path, monkeypatch)
+        results = index.search_jobs('acme', job_numbers={'1001'})
+        assert [r['job_number'] for r in results] == ['1001']
+
+    def test_without_a_filter_the_limit_still_applies(self, tmp_path, monkeypatch):
+        index = self._index_with_newer_inactive_matches(tmp_path, monkeypatch)
+        results = index.search_jobs('acme')
+        assert [r['job_number'] for r in results] == ['1003', '1002']
+
+    def test_match_ignores_case_and_keeps_sub_job_suffixes_distinct(self, tmp_path):
+        index = _make_index(tmp_path)
+        index.add_job('', 'Acme', '27173h', 'Sub', [], 'C:/CF/Acme/27173h', mtime=1.0)
+        index.add_job('', 'Acme', '27173', 'Parent', [], 'C:/CF/Acme/27173', mtime=2.0)
+        results = index.search_jobs('acme', job_numbers={'27173H'})
+        assert [r['job_number'] for r in results] == ['27173h']
+
+    def test_empty_filter_returns_nothing(self, tmp_path):
+        index = _make_index(tmp_path)
+        index.add_job('', 'Acme', '1001', 'Bracket', [], 'C:/CF/Acme/1001')
+        assert index.search_jobs('acme', job_numbers=set()) == []
+
+
 class TestIsPopulated:
     def test_empty_index(self, tmp_path):
         index = _make_index(tmp_path)

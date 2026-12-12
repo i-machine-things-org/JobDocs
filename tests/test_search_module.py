@@ -463,6 +463,19 @@ class TestSearchFromIndexActiveFilter:
         assert result is True
         assert [r['job_number'] for r in module.search_results] == ['1001']
 
+    def test_active_set_is_passed_into_the_index_query(self):
+        # CodeRabbit, PR #360: the filter has to reach search_jobs() itself,
+        # ahead of its result limit, not just run over what came back.
+        module = _make_module()
+        module._index = MagicMock()
+        module._index.search_jobs.return_value = []
+        module._index.search_quotes.return_value = []
+        module._active_job_filter = {'1001'}
+
+        module._search_from_index('term', True, True, True, True, False)
+
+        assert module._index.search_jobs.call_args.kwargs['job_numbers'] == {'1001'}
+
     def test_filter_none_keeps_every_result(self):
         module = _make_module()
         module._index = MagicMock()
