@@ -1943,7 +1943,12 @@ class ReportingModule(BaseModule):
             # without aliases rather than failing the export.
             self.log_message(f"Reporting: couldn't read customer_aliases.json ({type(exc).__name__})")
             return {}
-        return aliases if isinstance(aliases, dict) else {}
+        if not isinstance(aliases, dict):
+            return {}
+        # A hand-edited entry like {"ACME": 1} is dropped here so that
+        # customer falls through to folder matching instead of crashing
+        # _customer_reports_dir() on alias_target.strip().
+        return {key: value for key, value in aliases.items() if isinstance(value, str)}
 
     def _customer_reports_dir(self, customer: str) -> Optional[str]:
         """The customer's own "Reports" subfolder under customer_files_dir

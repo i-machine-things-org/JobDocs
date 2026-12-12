@@ -213,6 +213,27 @@ def test_load_customer_aliases_undecodable_file_returns_empty(tmp_path, _isolate
     assert mod._load_customer_aliases() == {}
 
 
+def test_load_customer_aliases_drops_entries_whose_value_is_not_a_string(tmp_path, _isolated_alias_config_dir):
+    # CodeRabbit, PR #360: {"ACME": 1} passes the dict check but would
+    # crash _customer_reports_dir() at alias_target.strip().
+    (_isolated_alias_config_dir / 'customer_aliases.json').write_text(
+        json.dumps({'ACME': 1, 'BETA': None, 'FABCO SYS': 'Fabco Systems LLC'}), encoding='utf-8',
+    )
+    mod = ReportingModule()
+    assert mod._load_customer_aliases() == {'FABCO SYS': 'Fabco Systems LLC'}
+
+
+def test_customer_reports_dir_ignores_a_non_string_alias_and_matches_the_folder(tmp_path, _isolated_alias_config_dir):
+    (_isolated_alias_config_dir / 'customer_aliases.json').write_text(json.dumps({'ACME': 1}), encoding='utf-8')
+    cf_root = tmp_path / 'customer_files'
+    (cf_root / 'Acme').mkdir(parents=True)
+
+    mod = ReportingModule()
+    mod.initialize(_make_app_context(tmp_path, cf_root))
+
+    assert mod._customer_reports_dir('ACME') == str(cf_root / 'Acme' / 'Reports')
+
+
 def test_customer_reports_dir_prefers_alias_over_other_matching(tmp_path, _isolated_alias_config_dir):
     """A saved alias wins outright, even for a renamed/merged customer where
     the DB value and the real folder share no textual relationship at all
