@@ -1429,12 +1429,14 @@ class SearchModule(BaseModule):
             self._naming_scan_id += 1
             self._naming_worker.cancel()
             self._naming_worker.wait()
-        if self._active_jobs_worker and self._active_jobs_worker.isRunning():
-            # No cancel() to call -- see _start_active_jobs_fetch()'s
-            # docstring -- so just bump the epoch (its callbacks drop a late
-            # delivery instead of resurrecting a search against UI state
-            # that's already been reset) and let it finish in the background.
-            self._active_jobs_epoch += 1
+        # No cancel() to call on the active-jobs worker -- see
+        # _start_active_jobs_fetch()'s docstring -- so bump the epoch (its
+        # callbacks drop a late delivery instead of resurrecting a search
+        # against UI state that's already been reset) and let it finish in
+        # the background. Bumped even when the worker has already stopped:
+        # its finished_ok/error delivery is queued to the GUI thread and can
+        # still be pending here (CodeRabbit, PR #360).
+        self._active_jobs_epoch += 1
 
         self.search_edit.clear()
         self.search_table.setRowCount(0)

@@ -728,14 +728,32 @@ class TestClearSearchAndCleanupHandleActiveJobsWorker:
         assert module._active_jobs_epoch == 4
         module._active_jobs_worker.wait.assert_not_called()
 
-    def test_clear_search_leaves_epoch_alone_when_nothing_is_running(self):
+    def test_clear_search_bumps_epoch_even_after_the_worker_has_stopped(self):
+        # CodeRabbit, PR #360: the worker's finished_ok/error delivery is
+        # queued to the GUI thread, so it can still be pending after
+        # isRunning() goes False. Clear must invalidate it anyway, or the
+        # delivery starts an empty-term search after the reset.
+        module = _make_module_for_clear_search()
+        module._active_jobs_worker = MagicMock()
+        module._active_jobs_worker.isRunning.return_value = False
+        module._active_jobs_epoch = 3
+        module._execute_search = MagicMock()
+
+        module.clear_search()
+        module._on_active_jobs_fetched({'1001'}, 3)
+
+        assert module._active_jobs_epoch == 4
+        assert module._active_job_filter is None
+        module._execute_search.assert_not_called()
+
+    def test_clear_search_with_no_worker_at_all_does_not_raise(self):
         module = _make_module_for_clear_search()
         module._active_jobs_worker = None
         module._active_jobs_epoch = 3
 
-        module.clear_search()  # must not raise
+        module.clear_search()
 
-        assert module._active_jobs_epoch == 3
+        assert module._active_jobs_epoch == 4
 
     def test_cleanup_bumps_epoch_and_waits_with_a_bound(self):
         # Unlike clear_search(), cleanup() runs at app/module teardown, where
