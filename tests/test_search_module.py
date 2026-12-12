@@ -910,3 +910,27 @@ class TestLegacyJobFolderSurvivesActiveFilter:
 
         assert results and results[0]['job_number'] == '1001 - flange'  # legacy display is unchanged
         assert module._passes_active_filter(results[0]) is True
+
+
+class TestStrictSearchKeepsSubJobSuffix:
+    def test_active_sub_job_folder_passes_the_filter(self, tmp_path):
+        # CodeRabbit, PR #360: the Strict live search used the same parser as
+        # the index, so '27173H_Bracket' came back as '27173' and an active
+        # 27173H was filtered out.
+        (tmp_path / 'Acme' / '27173H_Bracket').mkdir(parents=True)
+        app_context = MagicMock(is_readonly=MagicMock(return_value=False))
+        app_context.find_job_folders.return_value = []
+        app_context.find_quote_folders.return_value = []
+        worker = SearchWorker(
+            dirs_to_search=[('', str(tmp_path))], search_term='bracket', strict_mode=True,
+            search_customer=False, search_job=True, search_desc=True, search_drawing=True,
+            app_context=app_context,
+        )
+        results = []
+        worker.result_found.connect(results.append)
+        worker._strict_search()
+        module = SearchModule()
+        module._active_job_filter = {'27173H'}
+
+        assert [r['job_number'] for r in results] == ['27173H']
+        assert module._passes_active_filter(results[0]) is True

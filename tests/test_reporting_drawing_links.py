@@ -432,3 +432,21 @@ def test_job_folder_fallback_skips_a_directory_named_like_a_pdf(tmp_path):
 
     (job_dir / 'DWG-A rev2.pdf').write_bytes(b'%PDF-1.4 real file')
     assert mod._resolve_drawing_links(['30309'], ['DWG-A'], ['Acme']) == [(job_dir / 'DWG-A rev2.pdf').as_uri()]
+
+
+def test_job_folder_fallback_checks_the_sub_jobs_folder_then_its_parents(tmp_path):
+    cf_root = tmp_path / 'customer_files'
+    parent_dir = cf_root / 'Acme' / '30274_Frame'
+    sub_dir = cf_root / 'Acme' / '30274A_Bracket'
+    parent_dir.mkdir(parents=True)
+    sub_dir.mkdir(parents=True)
+    (parent_dir / 'DWG-P.pdf').write_bytes(b'%PDF-1.4 parent copy')
+    (sub_dir / 'DWG-S.pdf').write_bytes(b'%PDF-1.4 sub-job copy')
+    ctx = _make_app_context(tmp_path, cf_root)
+    ctx.get_search_index().add_job('', 'Acme', '30274', 'Frame', [], str(parent_dir), mtime=1.0)
+    ctx.get_search_index().add_job('', 'Acme', '30274A', 'Bracket', [], str(sub_dir), mtime=2.0)
+
+    mod = _make_module(ctx)
+    result = mod._resolve_drawing_links(['30274A', '30274A'], ['DWG-S', 'DWG-P'], ['Acme', 'Acme'])
+
+    assert result == [(sub_dir / 'DWG-S.pdf').as_uri(), (parent_dir / 'DWG-P.pdf').as_uri()]

@@ -190,3 +190,34 @@ def test_same_job_id_resolving_differently_on_two_rows_is_unlinked(tmp_path):
     result = mod._resolve_job_links(['30274', '30274'], ['Acme', 'Beta'])
 
     assert result == {}
+
+
+def test_sub_job_with_its_own_folder_links_that_folder_before_its_parent(tmp_path):
+    # SearchIndex now keeps a sub-job's suffix ("30274A_Frame" -> "30274A",
+    # CodeRabbit, PR #360), so the full Job value is tried before the parent's
+    # digit run.
+    cf_root = tmp_path / 'customer_files'
+    parent_dir = cf_root / 'Acme' / '30274_Frame'
+    sub_dir = cf_root / 'Acme' / '30274A_Bracket'
+    parent_dir.mkdir(parents=True)
+    sub_dir.mkdir(parents=True)
+    ctx = _make_app_context(tmp_path, cf_root)
+    ctx.get_search_index().add_job('', 'Acme', '30274', 'Frame', [], str(parent_dir), mtime=1.0)
+    ctx.get_search_index().add_job('', 'Acme', '30274A', 'Bracket', [], str(sub_dir), mtime=2.0)
+
+    mod = _make_module(ctx)
+    result = mod._resolve_job_links(['30274A', '30274'], ['Acme', 'Acme'])
+
+    assert result == {'30274A': Path(sub_dir).as_uri(), '30274': Path(parent_dir).as_uri()}
+
+
+def test_sub_job_with_only_its_own_folder_still_links(tmp_path):
+    cf_root = tmp_path / 'customer_files'
+    sub_dir = cf_root / 'Acme' / '30274A_Bracket'
+    sub_dir.mkdir(parents=True)
+    ctx = _make_app_context(tmp_path, cf_root)
+    ctx.get_search_index().add_job('', 'Acme', '30274A', 'Bracket', [], str(sub_dir))
+
+    mod = _make_module(ctx)
+
+    assert mod._resolve_job_links(['30274A'], ['Acme']) == {'30274A': Path(sub_dir).as_uri()}

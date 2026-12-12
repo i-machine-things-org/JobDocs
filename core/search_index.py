@@ -162,6 +162,16 @@ PRAGMA user_version = 5;
 COMMIT;
 """
 
+# _parse_job_folder() now keeps a sub-job suffix ('27173H_Bracket' -> '27173H',
+# was '27173'). Job rows indexed before that still hold the truncated number,
+# so force a cf re-index to re-parse them. bp rows don't use the parser.
+_MIGRATION_V6 = """
+BEGIN;
+DELETE FROM indexed_dirs WHERE kind = 'cf';
+PRAGMA user_version = 6;
+COMMIT;
+"""
+
 _MAX_RESULTS = 500
 
 
@@ -199,17 +209,26 @@ def _like_prefix(path: str) -> str:
     return path.replace('!', '!!').replace('%', '!%').replace('_', '!_') + os.sep + '%'
 
 
+# A job folder's leading job number: the digit run, plus a one- or two-letter
+# sub-job suffix (JobBOSS's "27173H") only when a separator or the end of the
+# name follows it -- so "27173H_Bracket" keeps its suffix, while a free-form
+# "12345Bracket" (no separator) still parses as 12345 + "Bracket".
+_JOB_FOLDER_NUMBER_RE = re.compile(r'^\d+(?:[A-Za-z]{1,2}(?=$|[_\- ]))?')
+
+
 def _parse_job_folder(dir_name: str) -> Tuple[str, str, List[str]]:
     """Extract (job_number, description, drawings) from a folder name.
 
     Handles underscore-separated names (12345_Desc_DWG-A) and free-form names
     that start with a job number but use spaces, dashes, or no separator
-    (e.g. '12345 Bracket Assembly', '12345-Shaft').
+    (e.g. '12345 Bracket Assembly', '12345-Shaft'). A sub-job's letter
+    suffix stays part of the job number ('27173H_Bracket' -> '27173H'), so
+    it can match JobBOSS's own Job value (CodeRabbit, PR #360).
     """
-    m = re.match(r'^(\d+)', dir_name)
+    m = _JOB_FOLDER_NUMBER_RE.match(dir_name)
     if not m:
         return '', dir_name, []
-    job_number = m.group(1)
+    job_number = m.group(0)
     remainder = dir_name[m.end():].lstrip('_- ')
 
     if not remainder:
@@ -260,7 +279,7 @@ class SearchIndex:
 
     def _migrate(self, conn: sqlite3.Connection) -> None:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
-        if version >= 5:
+        if version >= 6:
             return
         if version < 1:
             row = conn.execute(
@@ -301,6 +320,9 @@ class SearchIndex:
             # fully-corrected discovery logic too.
             logger.info("search_index: migrating schema to v5 (normalized paths, force re-index)")
             conn.executescript(_MIGRATION_V5)
+        if version < 6:
+            logger.info("search_index: migrating schema to v6 (sub-job suffixes, force cf re-index)")
+            conn.executescript(_MIGRATION_V6)
 
     def _dir_mtime(self, path: str) -> float:
         try:

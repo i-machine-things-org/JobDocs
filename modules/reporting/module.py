@@ -69,13 +69,29 @@ def _neutralize_formula_cell(value: str) -> str:
 # special float instead of leaving it as text.
 _SIMPLE_NUMBER_RE = re.compile(r'^-?\d+(\.\d+)?$')
 
-# A job folder on disk is only ever named starting with the plain digit run
-# of its job number (SearchIndex._parse_job_folder() uses this same regex) --
-# an assembly sub-component's own Job value (e.g. "30274A") has no folder of
-# its own, only its parent ("30274") does (see job_report.py's Assembly_Level
-# comment), so resolving a job-folder hyperlink always looks up this leading
-# digit run, never the full Job cell value verbatim.
+# The parent job number inside a Job cell value. An assembly sub-component
+# (e.g. "30274A") normally has no folder of its own, only its parent
+# ("30274") does (see job_report.py's Assembly_Level comment), so a job-folder
+# hyperlink falls back to this leading digit run. SearchIndex._parse_job_folder()
+# keeps a sub-job's suffix when such a folder does exist ("30274A_Frame" ->
+# "30274A"), so _job_folder_lookup_keys() tries the full value first.
 _JOB_NUMBER_PREFIX_RE = re.compile(r'^(\d+)')
+
+
+def _job_folder_lookup_keys(value: str, customer: str) -> List[Tuple[str, str]]:
+    """(customer, job_number) pairs to try, in order, for one Job cell: the
+    full value (a sub-job's own folder, if it has one), then its parent's
+    digit run. Empty when the value has no leading digits at all.
+    """
+    match = _JOB_NUMBER_PREFIX_RE.match(value or '')
+    if not match:
+        return []
+    base = match.group(1)
+    full = (value or '').strip()
+    keys = [(customer, full)] if full.upper() != base else []
+    keys.append((customer, base))
+    return keys
+
 
 _WORD_RE = re.compile(r'[A-Za-z0-9]+')
 
@@ -1784,29 +1800,31 @@ class ReportingModule(BaseModule):
         index_customers = (
             self._index_customer_names(customers) if customers is not None else [''] * len(job_numbers)
         )
-        key_by_row: Dict[int, Tuple[str, str]] = {}
+        keys_by_row: Dict[int, List[Tuple[str, str]]] = {}
         for i, value in enumerate(job_numbers):
-            match = _JOB_NUMBER_PREFIX_RE.match(value or '')
-            if match:
-                key_by_row[i] = (index_customers[i] if i < len(index_customers) else '', match.group(1))
-        if not key_by_row:
+            keys = _job_folder_lookup_keys(value, index_customers[i] if i < len(index_customers) else '')
+            if keys:
+                keys_by_row[i] = keys
+        if not keys_by_row:
             return {}
 
         try:
-            found = search_index.find_jobs_by_numbers(list(set(key_by_row.values())))
+            found = search_index.find_jobs_by_numbers(list({k for keys in keys_by_row.values() for k in keys}))
         except sqlite3.Error as exc:
             self.log_message(f"Reporting: job folder link lookup failed ({type(exc).__name__})")
             return {}
 
         uris_by_value: Dict[str, set] = {}
-        for i, key in key_by_row.items():
-            match = found.get(key)
+        for i, keys in keys_by_row.items():
             uri = None
-            if match and os.path.isdir(match['path']):
-                try:
-                    uri = Path(match['path']).as_uri()
-                except ValueError:
-                    uri = None
+            for key in keys:
+                match = found.get(key)
+                if match and os.path.isdir(match['path']):
+                    try:
+                        uri = Path(match['path']).as_uri()
+                    except ValueError:
+                        uri = None
+                    break
             uris_by_value.setdefault(job_numbers[i], set()).add(uri)
         return {
             value: next(iter(uris)) for value, uris in uris_by_value.items()
@@ -1910,48 +1928,51 @@ class ReportingModule(BaseModule):
         # match always wins. Each row is checked against its OWN job's
         # folder independently (no shared dict keyed by term), so two jobs
         # sharing a Drawing value never suppress each other.
-        job_bases: Dict[int, Tuple[str, str]] = {}
+        job_keys: Dict[int, List[Tuple[str, str]]] = {}
         for i in range(row_count):
             term = terms[i]
             if not term or _indexed_path(i) is not None:
                 continue
-            match = _JOB_NUMBER_PREFIX_RE.match(job_numbers[i] or '') if i < len(job_numbers) else None
-            if match:
-                # Scoped to the row's own customer folder, same as
-                # _resolve_job_links() (CodeRabbit, PR #360) -- an unscoped
-                # number could land on another customer's folder and link
-                # that customer's PDF.
-                job_bases[i] = (folder_customers[i], match.group(1))
+            # Scoped to the row's own customer folder, same as
+            # _resolve_job_links() (CodeRabbit, PR #360) -- an unscoped
+            # number could land on another customer's folder and link that
+            # customer's PDF. A sub-job's own folder is tried before its
+            # parent's (see _job_folder_lookup_keys()).
+            keys = _job_folder_lookup_keys(job_numbers[i], folder_customers[i]) if i < len(job_numbers) else []
+            if keys:
+                job_keys[i] = keys
 
-        if job_bases:
+        if job_keys:
             # Batched into one find_jobs_by_numbers() call rather than one
             # connection per row, same reasoning as _resolve_job_links().
             try:
-                job_matches = search_index.find_jobs_by_numbers(list(set(job_bases.values())))
+                job_matches = search_index.find_jobs_by_numbers(list({k for keys in job_keys.values() for k in keys}))
             except sqlite3.Error:
                 job_matches = {}
-            for i, base in job_bases.items():
-                job_match = job_matches.get(base)
-                if not job_match or not os.path.isdir(job_match['path']):
-                    continue
+            for i, keys in job_keys.items():
                 term_lower = terms[i].lower()
-                try:
-                    # isfile(), same as the indexed path's check: a folder
-                    # named like "DWG-A.pdf" must not be linked in place of
-                    # (or instead of) a real PDF (CodeRabbit, PR #360).
-                    pdf_name = next(
-                        (name for name in os.listdir(job_match['path'])
-                         if term_lower in name.lower() and name.lower().endswith('.pdf')
-                         and os.path.isfile(os.path.join(job_match['path'], name))),
-                        None,
-                    )
-                except OSError:
-                    continue
-                if pdf_name:
-                    try:
-                        results[i] = Path(os.path.join(job_match['path'], pdf_name)).as_uri()
-                    except ValueError:
+                for key in keys:
+                    job_match = job_matches.get(key)
+                    if not job_match or not os.path.isdir(job_match['path']):
                         continue
+                    try:
+                        # isfile(), same as the indexed path's check: a
+                        # folder named like "DWG-A.pdf" must not be linked in
+                        # place of a real PDF (CodeRabbit, PR #360).
+                        pdf_name = next(
+                            (name for name in os.listdir(job_match['path'])
+                             if term_lower in name.lower() and name.lower().endswith('.pdf')
+                             and os.path.isfile(os.path.join(job_match['path'], name))),
+                            None,
+                        )
+                    except OSError:
+                        continue
+                    if pdf_name:
+                        try:
+                            results[i] = Path(os.path.join(job_match['path'], pdf_name)).as_uri()
+                        except ValueError:
+                            pass
+                        break
 
         for i in range(row_count):
             if results[i] is not None:
