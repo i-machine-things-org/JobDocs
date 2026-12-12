@@ -1580,6 +1580,14 @@ class ReportingModule(BaseModule):
         def esc(value) -> str:
             return html.escape(str(value)) if value not in (None, "") else ""
 
+        def esc_cell(value) -> str:
+            # Qt's rich-text layout turns a raw line feed into a space, which
+            # ran multi-line cells (Shipping Instructions, Notes) together
+            # (CodeRabbit, PR #360). <br/> is added after escaping so it
+            # stays markup rather than becoming literal text.
+            text = esc(value).replace('\r\n', '\n').replace('\r', '\n')
+            return text.replace('\n', '<br/>')
+
         title_block = self._export_title_block()
         headers, data_rows = self._export_table_rows()
         report_def = self._effective_report_def()
@@ -1630,7 +1638,7 @@ class ReportingModule(BaseModule):
                 # same "flag this value" treatment as shop-schedule's print
                 # layout (its .overdue class) rather than JobDocs' prior look.
                 extra = ' color:#cc0000; font-weight:bold;' if (row_idx, col_idx) in highlighted_cells else ''
-                cells.append(f'<td style="{self._PDF_TD_STYLE}{extra}">{esc(value)}</td>')
+                cells.append(f'<td style="{self._PDF_TD_STYLE}{extra}">{esc_cell(value)}</td>')
             parts.append('<tr>' + ''.join(cells) + '</tr>')
         parts.append('</table>')
 

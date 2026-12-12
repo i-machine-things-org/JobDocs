@@ -102,6 +102,7 @@
 - **Prune failed pre-render items before the print pass.** If pre-rendering a page fails, remove it from the "to print" list too, or the same bad file is retried (and re-fails) during actual printing.
 - **On toolbar-hook failure, still fall back — don't drop the files.** If an action can't be hooked, extend the OS-fallback list with the pending files instead of cancelling silently.
 - **A control forced to a value by another mode must save the user's own value and restore it when the mode ends.** (CodeRabbit, PR #360) Customer-Facing Export forced "Exclude assembly sub-jobs" on, but turning it off left it on, so the next internal report silently dropped sub-jobs.
+- **QTextDocument rich text collapses a raw line feed into a space.** (CodeRabbit, PR #360) Multi-line cells in the PDF export ran together. HTML-escape first, then replace `\n` with `<br/>` so the break is markup, not escaped text.
 
 ## Search / SQLite Index (JobDocs)
 

@@ -887,3 +887,42 @@ def test_export_report_writes_when_no_report_lands_during_the_dialogs(qapp, tmp_
     mod.export_report()
 
     assert written == [str(tmp_path / 'chosen.xlsx')]
+
+
+def test_pdf_export_keeps_line_breaks_inside_a_cell(qapp, tmp_path, monkeypatch):
+    """CodeRabbit, PR #360: Qt's rich text turns a raw LF inside a <td> into a
+    space, so separate Shipping Instructions lines ran together in the PDF.
+    The cell must carry <br/> markup, added after HTML escaping.
+    """
+    import PyQt6.QtGui
+
+    captured = {}
+
+    class _RecordingDocument:
+        def setHtml(self, markup):
+            captured['html'] = markup
+
+        def print(self, _printer):
+            pass
+
+    monkeypatch.setattr(PyQt6.QtGui, 'QTextDocument', _RecordingDocument)
+
+    report_def = REPORTS['Job Report']
+    mod = ReportingModule()
+    mod._last_report_type = 'Job Report'
+    mod._last_customer_facing = False
+    mod._last_filters = {}
+    table = QTableWidget()
+    table.setColumnCount(len(report_def.headers))
+    for col, label in enumerate(report_def.headers):
+        table.setHorizontalHeaderItem(col, QTableWidgetItem(label))
+    table.insertRow(0)
+    for col, key in enumerate(report_def.columns):
+        value = {'shipping_instructions': 'Ship via A & B\r\nCall first', 'notes': 'one line'}.get(key, 'x')
+        table.setItem(0, col, QTableWidgetItem(value))
+    mod.report_table = table
+
+    mod._export_pdf(str(tmp_path / 'out.pdf'))
+
+    assert 'Ship via A &amp; B<br/>Call first' in captured['html']
+    assert '>one line<' in captured['html']
