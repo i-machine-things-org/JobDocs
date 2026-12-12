@@ -701,3 +701,44 @@ def test_generate_report_does_not_commit_metadata_until_success(qapp, tmp_path, 
     assert mod._last_customer_facing is False
     assert mod._last_filters == {}
     assert mod.report_table.rowCount() == 1
+
+
+def _module_with_fake_filter_widgets(exclude_assemblies_checked):
+    mod = ReportingModule()
+    mod.report_type_combo = _FakeCombo('Job Report')
+    mod.customer_facing_check = _FakeCheckBox(checked=False)
+    mod.exclude_assemblies_check = _FakeCheckBox(checked=exclude_assemblies_checked)
+    mod.department_split_check = _FakeCheckBox(checked=False)
+    for name in ('customer_filter_btn', 'employee_filter_btn', 'report_start_date', 'report_end_date'):
+        setattr(mod, name, _FakeButton())
+    return mod
+
+
+def _toggle_customer_facing(mod, checked):
+    mod.customer_facing_check.setChecked(checked)
+    mod._on_customer_facing_toggled(checked)
+
+
+@pytest.mark.parametrize('user_choice', [False, True])
+def test_customer_facing_toggle_restores_the_users_exclude_assemblies_choice(user_choice):
+    """CodeRabbit, PR #360: turning Customer-Facing Export on forces "Exclude
+    assembly sub-jobs" on; turning it back off must restore whatever the
+    user had chosen, not leave it forced on for the next internal report.
+    """
+    mod = _module_with_fake_filter_widgets(exclude_assemblies_checked=user_choice)
+
+    _toggle_customer_facing(mod, True)
+    assert mod.exclude_assemblies_check.isChecked() is True
+
+    _toggle_customer_facing(mod, False)
+    assert mod.exclude_assemblies_check.isChecked() is user_choice
+
+
+def test_customer_facing_toggle_twice_on_still_restores_the_original_choice():
+    mod = _module_with_fake_filter_widgets(exclude_assemblies_checked=False)
+
+    _toggle_customer_facing(mod, True)
+    mod._on_customer_facing_toggled(True)  # a repeat "on" must not overwrite the saved choice with the forced value
+    _toggle_customer_facing(mod, False)
+
+    assert mod.exclude_assemblies_check.isChecked() is False

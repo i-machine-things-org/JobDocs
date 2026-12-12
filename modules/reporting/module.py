@@ -804,6 +804,10 @@ class ReportingModule(BaseModule):
         self._selected_employees = []
         self._last_department_split = False
         self._last_customer_facing = False
+        # The user's own "Exclude assembly sub-jobs" choice from just before
+        # Customer-Facing Export forced it on -- put back when that mode is
+        # turned off (None = nothing to restore).
+        self._exclude_assemblies_before_customer_facing: Optional[bool] = None
 
         self._db_ready = False
         self._connect_worker = None
@@ -957,9 +961,18 @@ class ReportingModule(BaseModule):
         from visibly showing "unchecked" while that's happening, the same
         "don't silently ignore whatever's set" rule _update_filter_enabled_state
         already follows for the other filters.
+
+        Turning the mode off restores whatever the checkbox held before it
+        was forced on, so an internal report run afterward doesn't silently
+        drop sub-jobs the user never asked to exclude.
         """
         if checked:
+            if self._exclude_assemblies_before_customer_facing is None:
+                self._exclude_assemblies_before_customer_facing = self.exclude_assemblies_check.isChecked()
             self.exclude_assemblies_check.setChecked(True)
+        elif self._exclude_assemblies_before_customer_facing is not None:
+            self.exclude_assemblies_check.setChecked(self._exclude_assemblies_before_customer_facing)
+            self._exclude_assemblies_before_customer_facing = None
         self._update_filter_enabled_state(self.report_type_combo.currentText())
 
     def _report_columns(self, report_type: str) -> tuple:
