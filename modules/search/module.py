@@ -1234,7 +1234,17 @@ class SearchModule(BaseModule):
         """
         if result.get('is_quote') or result['customer'].startswith(_NON_JOB_RESULT_PREFIXES):
             return True
-        return result['job_number'].strip().upper() in self._active_job_filter
+        job_number = result['job_number'].strip().upper()
+        if job_number in self._active_job_filter:
+            return True
+        # Search All Folders keeps the whole first "_"-separated part of a
+        # folder name as its job number, so "1001 - flange" stays exactly
+        # that, where Strict mode (and the index) parse the same folder as
+        # "1001". Parse it the Strict way before giving up on it
+        # (CodeRabbit, PR #360). The raw check above still comes first, for
+        # job numbers the folder parser can't produce (e.g. "AB-100").
+        parsed = _parse_job_folder(job_number)[0]
+        return bool(parsed) and parsed in self._active_job_filter
 
     # ==================== Sorting ====================
 

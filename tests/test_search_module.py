@@ -429,6 +429,23 @@ class TestPassesActiveFilter:
 
         assert module._passes_active_filter({'customer': '[ITAR] Acme', 'job_number': '27173H'}) is False
 
+    def test_legacy_job_number_with_trailing_text_is_parsed_before_matching(self):
+        # CodeRabbit, PR #360: Search All Folders reports "Acme/1001 - flange"
+        # as job_number "1001 - flange"; Strict parses the same folder as
+        # "1001". An active 1001 must survive either way.
+        module = SearchModule()
+        module._active_job_filter = {'1001'}
+
+        assert module._passes_active_filter({'customer': 'Acme', 'job_number': '1001 - flange'}) is True
+        assert module._passes_active_filter({'customer': 'Acme', 'job_number': '1002 - shaft'}) is False
+        assert module._passes_active_filter({'customer': 'Acme', 'job_number': '(no job #)'}) is False
+
+    def test_job_number_the_folder_parser_cannot_produce_still_matches_exactly(self):
+        module = SearchModule()
+        module._active_job_filter = {'AB-100'}
+
+        assert module._passes_active_filter({'customer': 'Acme', 'job_number': 'ab-100'}) is True
+
     def test_blueprint_result_always_passes(self):
         module = SearchModule()
         module._active_job_filter = set()  # empty -- would fail a real job check
@@ -881,3 +898,15 @@ class TestLegacyQuotesSurviveActiveFilter:
             for r in _legacy_results(tmp_path, 'q200', quote_folder_path='Sales/Quotes')
         }
         assert results[os.path.join('Acme', 'Sales', 'Quotes', 'Q200')]['is_quote'] is True
+
+
+class TestLegacyJobFolderSurvivesActiveFilter:
+    def test_free_form_legacy_job_folder_matches_its_active_job(self, tmp_path):
+        (tmp_path / 'Acme' / '1001 - flange').mkdir(parents=True)
+        module = SearchModule()
+        module._active_job_filter = {'1001'}
+
+        results = [r for r in _legacy_results(tmp_path, 'flange') if r['path'].endswith('1001 - flange')]
+
+        assert results and results[0]['job_number'] == '1001 - flange'  # legacy display is unchanged
+        assert module._passes_active_filter(results[0]) is True
