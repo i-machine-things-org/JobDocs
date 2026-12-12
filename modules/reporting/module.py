@@ -446,19 +446,24 @@ def _write_xlsx_report_sheet(ws, title_block: list, headers: list, data_rows: li
         if report_def and report_def.drawing_column in report_def.columns else None
     )
 
-    def _apply_link(col_idx: int, target: Optional[str]):
+    def _apply_link(sheet_row: int, col_idx: int, target: Optional[str]):
         if not target:
             return
-        link_cell = ws.cell(row=ws.max_row, column=col_idx + 1)
+        link_cell = ws.cell(row=sheet_row, column=col_idx + 1)
         link_cell.hyperlink = target
         link_cell.font = Font(color='0563C1', underline='single')
 
     ws.append(safe_headers)
     for row_idx, row in enumerate(data_rows):
         ws.append([_numeric_or_text(v) for v in row])
+        # The row just appended, computed once -- not ws.max_row, which
+        # scans every populated cell on each call (quadratic over a long
+        # export; CodeRabbit, PR #360) and also doesn't advance past an
+        # all-empty row (see the Department Average note below).
+        sheet_row = header_row_idx + 1 + row_idx
         if pct_eff_cols:
             for col_idx in pct_eff_cols:
-                ws.cell(row=ws.max_row, column=col_idx).number_format = _PCT_DISPLAY_FORMAT
+                ws.cell(row=sheet_row, column=col_idx).number_format = _PCT_DISPLAY_FORMAT
         # Any cell with an embedded line break (e.g. Job Report's Shipping
         # Instructions) needs Excel's own "Wrap Text" format to actually show
         # more than its first line -- an embedded "\n" alone just overflows
@@ -467,11 +472,11 @@ def _write_xlsx_report_sheet(ws, title_block: list, headers: list, data_rows: li
         # generic file needing to know which report/column that is.
         for col_idx, value in enumerate(row, start=1):
             if isinstance(value, str) and '\n' in value:
-                ws.cell(row=ws.max_row, column=col_idx).alignment = Alignment(wrap_text=True, vertical='top')
+                ws.cell(row=sheet_row, column=col_idx).alignment = Alignment(wrap_text=True, vertical='top')
         if job_col_idx is not None and job_link_map:
-            _apply_link(job_col_idx, job_link_map.get(row[job_col_idx]))
+            _apply_link(sheet_row, job_col_idx, job_link_map.get(row[job_col_idx]))
         if drawing_col_idx is not None and drawing_links is not None and row_idx < len(drawing_links):
-            _apply_link(drawing_col_idx, drawing_links[row_idx])
+            _apply_link(sheet_row, drawing_col_idx, drawing_links[row_idx])
 
     # Same row_highlight() flag as the on-screen report_table
     # (_on_report_rows) -- reapplied here from the exported string values
