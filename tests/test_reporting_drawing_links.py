@@ -392,3 +392,26 @@ def test_resolved_customer_name_never_links_another_customers_drawing(tmp_path, 
     result = mod._resolve_drawing_links(['10001'], ['DWG-A'], ['FABCO SYS'])
 
     assert result == [None]
+
+
+def test_job_folder_fallback_never_uses_another_customers_folder(tmp_path):
+    """CodeRabbit, PR #360: the job-folder fallback looked up "30274" without
+    a customer and took the newest folder, so Acme's row could link the
+    drawing inside a newer Beta folder that starts with the same digits.
+    """
+    cf_root = tmp_path / 'customer_files'
+    acme_dir = cf_root / 'Acme' / '30274_Frame'
+    beta_dir = cf_root / 'Beta' / '30274_Other'
+    acme_dir.mkdir(parents=True)
+    beta_dir.mkdir(parents=True)
+    (beta_dir / 'DWG-A.pdf').write_bytes(b'%PDF-1.4 beta copy')
+
+    ctx = _make_app_context(tmp_path, cf_root)
+    ctx.get_search_index().add_job('', 'Acme', '30274', 'Frame', [], str(acme_dir), mtime=1.0)
+    ctx.get_search_index().add_job('', 'Beta', '30274', 'Other', [], str(beta_dir), mtime=2.0)
+
+    mod = _make_module(ctx)
+    assert mod._resolve_drawing_links(['30274A'], ['DWG-A'], ['Acme']) == [None]
+
+    (acme_dir / 'DWG-A.pdf').write_bytes(b'%PDF-1.4 acme copy')
+    assert mod._resolve_drawing_links(['30274A'], ['DWG-A'], ['Acme']) == [(acme_dir / 'DWG-A.pdf').as_uri()]

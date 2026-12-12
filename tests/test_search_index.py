@@ -197,6 +197,45 @@ class TestFindBlueprintPdfs:
         assert found[('', 'DWG-A')] == {'path': os.path.join('C:/Blueprints/Acme', 'DWG-A.pdf')}
 
 
+class TestFindJobsByNumbers:
+    """CodeRabbit, PR #360: the batched job-folder lookup is scoped per
+    (customer, job_number) pair, like find_blueprint_pdfs() -- "newest folder
+    with this number" alone could pick another customer's folder.
+    """
+
+    def test_scopes_each_pair_to_its_own_customer(self, tmp_path):
+        index = _make_index(tmp_path)
+        index.add_job('', 'Acme', '30274', 'Frame', [], 'C:/CF/Acme/30274_Frame', mtime=1.0)
+        index.add_job('', 'Beta', '30274', 'Other', [], 'C:/CF/Beta/30274_Other', mtime=2.0)  # newer
+        found = index.find_jobs_by_numbers([('Acme', '30274'), ('Beta', '30274'), ('Gamma', '30274')])
+        assert found[('Acme', '30274')]['path'] == 'C:/CF/Acme/30274_Frame'
+        assert found[('Beta', '30274')]['path'] == 'C:/CF/Beta/30274_Other'
+        assert ('Gamma', '30274') not in found
+
+    def test_customer_comparison_ignores_case(self, tmp_path):
+        index = _make_index(tmp_path)
+        index.add_job('', 'Acme Corp', '30309', 'Bracket', [], 'C:/CF/Acme Corp/30309_Bracket')
+        assert ('ACME CORP', '30309') in index.find_jobs_by_numbers([('ACME CORP', '30309')])
+
+    def test_unscoped_lookup_refuses_a_number_shared_by_two_customers(self, tmp_path):
+        index = _make_index(tmp_path)
+        index.add_job('', 'Acme', '30274', 'Frame', [], 'C:/CF/Acme/30274_Frame', mtime=1.0)
+        index.add_job('', 'Beta', '30274', 'Other', [], 'C:/CF/Beta/30274_Other', mtime=2.0)
+        assert index.find_jobs_by_numbers([('', '30274')]) == {}
+
+    def test_unscoped_lookup_takes_the_newest_folder_of_a_single_customer(self, tmp_path):
+        index = _make_index(tmp_path)
+        index.add_job('', 'Acme', '30274', 'Frame', [], 'C:/CF/Acme/30274_Frame', mtime=1.0)
+        index.add_job('ITAR', 'Acme', '30274', 'Frame', [], 'C:/ITAR/Acme/30274_Frame', mtime=2.0)
+        found = index.find_jobs_by_numbers([('', '30274')])
+        assert found[('', '30274')] == {'customer': '[ITAR] Acme', 'path': 'C:/ITAR/Acme/30274_Frame'}
+
+    def test_empty_or_blank_input_returns_empty(self, tmp_path):
+        index = _make_index(tmp_path)
+        assert index.find_jobs_by_numbers([]) == {}
+        assert index.find_jobs_by_numbers([('Acme', ''), ('Acme', None)]) == {}
+
+
 class TestIsPopulated:
     def test_empty_index(self, tmp_path):
         index = _make_index(tmp_path)

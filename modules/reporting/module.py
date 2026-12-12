@@ -1678,26 +1678,31 @@ class ReportingModule(BaseModule):
 
         uses_total_rows = bool(report_def and report_def.uses_employee_total_rows)
 
+        # 'customer' scopes both the job-folder and the blueprints-index
+        # lookups to each row's own customer (CodeRabbit, PR #357/#360) --
+        # None (not a missing/empty column) when the report type has no
+        # customer column at all, so both fall back to their unscoped
+        # behavior rather than erroring.
+        customer_col_idx = (
+            report_def.columns.index('customer')
+            if report_def is not None and 'customer' in report_def.columns else None
+        )
+        row_customers = [row[customer_col_idx] for row in data_rows] if customer_col_idx is not None else None
+
         job_link_map: Dict[str, str] = {}
         if report_def is not None and report_def.job_number_column in report_def.columns:
             job_col_idx = report_def.columns.index(report_def.job_number_column)
-            job_link_map = self._resolve_job_links([row[job_col_idx] for row in data_rows])
+            job_link_map = self._resolve_job_links([row[job_col_idx] for row in data_rows], row_customers)
 
         drawing_links: Optional[List[Optional[str]]] = None
         if (report_def is not None and report_def.drawing_column in report_def.columns
                 and report_def.job_number_column in report_def.columns):
             drawing_col_idx = report_def.columns.index(report_def.drawing_column)
             job_col_idx = report_def.columns.index(report_def.job_number_column)
-            # 'customer' scopes the blueprints-index lookup to each row's own
-            # customer (CodeRabbit follow-up, PR #357, discussion_r4894150639)
-            # -- None (not a missing/empty column) when the report type has
-            # no customer column at all, so _resolve_drawing_links() falls
-            # back to its old unscoped behavior rather than erroring.
-            customer_col_idx = report_def.columns.index('customer') if 'customer' in report_def.columns else None
             drawing_links = self._resolve_drawing_links(
                 [row[job_col_idx] for row in data_rows],
                 [row[drawing_col_idx] for row in data_rows],
-                [row[customer_col_idx] for row in data_rows] if customer_col_idx is not None else None,
+                row_customers,
             )
 
         wb = Workbook()
@@ -1738,7 +1743,7 @@ class ReportingModule(BaseModule):
 
         wb.save(file_path)
 
-    def _resolve_job_links(self, job_numbers: List[str]) -> Dict[str, str]:
+    def _resolve_job_links(self, job_numbers: List[str], customers: Optional[List[str]] = None) -> Dict[str, str]:
         """Map each raw Job ID cell value to a file:// URI for its job folder,
         for _write_xlsx_report_sheet() to turn into a clickable hyperlink.
 
@@ -1750,35 +1755,50 @@ class ReportingModule(BaseModule):
         see _JOB_NUMBER_PREFIX_RE. A resolved path is also confirmed to still
         exist on disk before being linked, since the index can lag a folder
         that was since renamed or moved.
+
+        customers (parallel to job_numbers, one per row) scopes each lookup
+        to that row's own customer folder (CodeRabbit, PR #360): looking up
+        "30274" for Acme's "30274A" must not land on a newer Beta folder that
+        starts with the same digits. Without customers, a number whose
+        indexed folders span more than one customer stays unlinked. If the
+        same Job ID shows on rows that resolve to different folders, that
+        Job ID is left unlinked too, since the map is keyed by the text.
         """
         search_index = self.app_context.get_search_index()
         if search_index is None or not search_index.is_populated():
             return {}
 
-        base_by_value: Dict[str, str] = {}
-        for value in job_numbers:
+        index_customers = (
+            self._index_customer_names(customers) if customers is not None else [''] * len(job_numbers)
+        )
+        key_by_row: Dict[int, Tuple[str, str]] = {}
+        for i, value in enumerate(job_numbers):
             match = _JOB_NUMBER_PREFIX_RE.match(value or '')
             if match:
-                base_by_value[value] = match.group(1)
-        if not base_by_value:
+                key_by_row[i] = (index_customers[i] if i < len(index_customers) else '', match.group(1))
+        if not key_by_row:
             return {}
 
         try:
-            found = search_index.find_jobs_by_numbers(list(set(base_by_value.values())))
+            found = search_index.find_jobs_by_numbers(list(set(key_by_row.values())))
         except sqlite3.Error as exc:
             self.log_message(f"Reporting: job folder link lookup failed ({type(exc).__name__})")
             return {}
 
-        job_link_map = {}
-        for value, base in base_by_value.items():
-            match = found.get(base)
-            if not match or not os.path.isdir(match['path']):
-                continue
-            try:
-                job_link_map[value] = Path(match['path']).as_uri()
-            except ValueError:
-                continue
-        return job_link_map
+        uris_by_value: Dict[str, set] = {}
+        for i, key in key_by_row.items():
+            match = found.get(key)
+            uri = None
+            if match and os.path.isdir(match['path']):
+                try:
+                    uri = Path(match['path']).as_uri()
+                except ValueError:
+                    uri = None
+            uris_by_value.setdefault(job_numbers[i], set()).add(uri)
+        return {
+            value: next(iter(uris)) for value, uris in uris_by_value.items()
+            if len(uris) == 1 and None not in uris
+        }
 
     def _resolve_drawing_links(
         self, job_numbers: List[str], drawings: List[str], customers: Optional[List[str]] = None,
@@ -1877,14 +1897,18 @@ class ReportingModule(BaseModule):
         # match always wins. Each row is checked against its OWN job's
         # folder independently (no shared dict keyed by term), so two jobs
         # sharing a Drawing value never suppress each other.
-        job_bases: Dict[int, str] = {}
+        job_bases: Dict[int, Tuple[str, str]] = {}
         for i in range(row_count):
             term = terms[i]
             if not term or _indexed_path(i) is not None:
                 continue
             match = _JOB_NUMBER_PREFIX_RE.match(job_numbers[i] or '') if i < len(job_numbers) else None
             if match:
-                job_bases[i] = match.group(1)
+                # Scoped to the row's own customer folder, same as
+                # _resolve_job_links() (CodeRabbit, PR #360) -- an unscoped
+                # number could land on another customer's folder and link
+                # that customer's PDF.
+                job_bases[i] = (folder_customers[i], match.group(1))
 
         if job_bases:
             # Batched into one find_jobs_by_numbers() call rather than one

@@ -948,29 +948,40 @@ class SearchIndex:
         display_customer = f"[ITAR] {row['customer']}" if prefix == 'ITAR' else row['customer']
         return {'customer': display_customer, 'path': row['path']}
 
-    def find_jobs_by_numbers(self, job_numbers: List[str]) -> Dict[str, Dict]:
-        """Batched form of find_job_by_number() for resolving many job numbers
-        at once (e.g. one Reports-tab export) without opening a separate
-        connection per row. Returns a dict keyed by job_number (as given --
-        case preserved) to {'customer', 'path'} for every number a match was
-        found for; a number with no match is simply absent, same "confirmed
-        no match" semantics as find_job_by_number()'s None return.
+    def find_jobs_by_numbers(self, terms: List[Tuple[str, str]]) -> Dict[Tuple[str, str], Dict]:
+        """Resolve many (customer, job_number) pairs to job folders at once
+        (e.g. one Reports-tab export) without opening a separate connection
+        per row. Returns a dict keyed by the exact pair given (case
+        preserved) to {'customer', 'path'} for every pair a folder was found
+        for; a pair with no match is simply absent, same "confirmed no
+        match" semantics as find_job_by_number()'s None return.
+
+        Each pair is scoped to its own customer folder name (CodeRabbit, PR
+        #360), the same way find_blueprint_pdfs() scopes drawings: an
+        unscoped "newest folder with this number" could pick a different
+        customer's folder that happens to start with the same digits. Pass
+        '' for customer to look up unscoped; that refuses a number whose
+        matches span more than one customer instead of letting mtime pick
+        one (same rule as _pick_unambiguous_blueprint_row()).
         """
-        unique = sorted({jn for jn in job_numbers if jn})
+        unique = sorted({(c or '', jn) for c, jn in terms if jn})
         if not unique:
             return {}
-        results: Dict[str, Dict] = {}
+        results: Dict[Tuple[str, str], Dict] = {}
         with closing(self._connect(timeout=5.0)) as conn:
-            for job_number in unique:
-                row = conn.execute(
-                    "SELECT * FROM jobs WHERE job_number = ? COLLATE NOCASE"
-                    " ORDER BY mtime DESC LIMIT 1",
-                    (job_number,),
-                ).fetchone()
-                if row is not None:
-                    prefix = row['prefix']
-                    display_customer = f"[ITAR] {row['customer']}" if prefix == 'ITAR' else row['customer']
-                    results[job_number] = {'customer': display_customer, 'path': row['path']}
+            for customer, job_number in unique:
+                query = "SELECT * FROM jobs WHERE job_number = ? COLLATE NOCASE"
+                params: list = [job_number]
+                if customer:
+                    query += " AND customer = ? COLLATE NOCASE"
+                    params.append(customer)
+                query += " ORDER BY mtime DESC"
+                rows = conn.execute(query, params).fetchall()
+                if not rows or len({row['customer'].casefold() for row in rows}) > 1:
+                    continue
+                row = rows[0]
+                display_customer = f"[ITAR] {row['customer']}" if row['prefix'] == 'ITAR' else row['customer']
+                results[(customer, job_number)] = {'customer': display_customer, 'path': row['path']}
         return results
 
     @staticmethod
