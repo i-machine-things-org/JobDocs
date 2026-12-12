@@ -11,6 +11,8 @@ import os
 from datetime import datetime
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from modules.search.module import SearchModule, SearchWorker
 
 
@@ -898,6 +900,25 @@ class TestLegacyQuotesSurviveActiveFilter:
             for r in _legacy_results(tmp_path, 'q200', quote_folder_path='Sales/Quotes')
         }
         assert results[os.path.join('Acme', 'Sales', 'Quotes', 'Q200')]['is_quote'] is True
+
+    @pytest.mark.parametrize('quote_folder_path', ['', '.'])
+    def test_empty_quote_folder_path_flags_quotes_under_the_customer(self, tmp_path, quote_folder_path):
+        # CodeRabbit, PR #361: with an empty setting, find_quote_folders()
+        # lists Acme/Q100 as a quote, but the legacy flag needed a non-empty
+        # path, so Search All Folders dropped it under Active Jobs Only.
+        (tmp_path / 'Acme' / 'Q100').mkdir(parents=True)
+        module = SearchModule()
+        module._active_job_filter = {'1001'}
+
+        results = {
+            os.path.relpath(r['path'], tmp_path): r
+            for r in _legacy_results(tmp_path, 'acme', quote_folder_path=quote_folder_path)
+        }
+
+        quote = results[os.path.join('Acme', 'Q100')]
+        assert quote['is_quote'] is True
+        assert module._passes_active_filter(quote) is True
+        assert results['Acme']['is_quote'] is False  # the customer folder itself never is
 
 
 class TestLegacyJobFolderSurvivesActiveFilter:

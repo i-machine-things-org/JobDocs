@@ -55,6 +55,7 @@
 - **A name matching under both the standard and ITAR roots is two folders, not one.** (CodeRabbit, PR #360) `_customer_reports_dir()` took the first match in listing order, so "Acme" in both roots always picked standard. With nothing on the row to choose a root, refuse to guess.
 - **Carry a result's kind as data, not only as a display label.** (CodeRabbit, PR #360) Active Jobs Only exempted quotes by their "[Quote]" label, which Search All Folders never sets, so its quotes were dropped. Legacy results now carry `is_quote`.
 - **Two producers of the same field must agree on its format before a filter compares it.** (CodeRabbit, PR #360) Legacy search reported "1001 - flange" as the job number where Strict parsed "1001", so an active job vanished only in legacy mode. Normalize at the filter.
+- **Mirror the producer on empty settings.** (CodeRabbit, PR #361) `quote_folder_path=""` makes `find_quote_folders()` list customer subfolders, but the legacy `is_quote` check needed a non-empty path. Path-derived flags must treat empty/"." settings as the producer does.
 
 ## Qt / PyQt6 UI Patterns
 

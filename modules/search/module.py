@@ -332,11 +332,14 @@ class SearchWorker(QThread):
         # is flagged is_quote, so Active Jobs Only lets it through the same
         # way it lets labelled "[Quote]" results through in Strict mode --
         # a legacy quote has no "[Quote]" label and its job number is just
-        # "(no job #)" (CodeRabbit, PR #360).
+        # "(no job #)" (CodeRabbit, PR #360). An empty (or ".") setting puts
+        # quotes directly under the customer folder, as find_quote_folders()
+        # reads it, so every customer subfolder counts -- the customer folder
+        # itself never does (CodeRabbit, PR #361).
         quote_parts = [
             part.casefold()
             for part in re.split(r'[\\/]+', self.app_context.get_setting('quote_folder_path', 'Quotes') or '')
-            if part
+            if part and part != '.'
         ]
         try:
             for root, dirs, files in os.walk(base_dir):
@@ -389,7 +392,7 @@ class SearchWorker(QThread):
                     except OSError:
                         mod_time = datetime.now()
 
-                    is_quote = bool(quote_parts) and len(path_parts) > 1 + len(quote_parts) and [
+                    is_quote = len(path_parts) > 1 + len(quote_parts) and [
                         part.casefold() for part in path_parts[1:1 + len(quote_parts)]
                     ] == quote_parts
 
