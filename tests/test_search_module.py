@@ -7,10 +7,11 @@ otherwise a failed query could be reported as "Found 0 result(s)", or (after
 the index is disabled following repeated failures) crash on None.is_fully_covered().
 """
 
+import os
 from datetime import datetime
 from unittest.mock import MagicMock, patch
 
-from modules.search.module import SearchModule
+from modules.search.module import SearchModule, SearchWorker
 
 
 def _make_module() -> SearchModule:
@@ -831,3 +832,52 @@ class TestSearchFinishedCountsShownRows:
         module._on_search_finished(2)
 
         module.search_status_label.setText.assert_called_with("Found 1 result(s)")
+
+
+def _legacy_results(base_dir, term, quote_folder_path='Quotes'):
+    settings = {'quote_folder_path': quote_folder_path}
+    app_context = MagicMock(get_setting=lambda key, default=None: settings.get(key, default))
+    worker = SearchWorker(
+        dirs_to_search=[('', str(base_dir))], search_term=term, strict_mode=False,
+        search_customer=True, search_job=True, search_desc=True, search_drawing=True,
+        app_context=app_context,
+    )
+    results = []
+    worker.result_found.connect(results.append)
+    worker._legacy_search()
+    return results
+
+
+class TestLegacyQuotesSurviveActiveFilter:
+    """CodeRabbit, PR #360: Search All Folders emits Acme/Quotes/Q100 as
+    customer "Acme", job "(no job #)" -- no "[Quote]" label -- so Active Jobs
+    Only dropped it, though quotes are documented as unaffected."""
+
+    def test_quote_folder_and_its_contents_are_flagged_and_pass(self, tmp_path):
+        (tmp_path / 'Acme' / 'Quotes' / 'Q100 bracket' / 'drawings').mkdir(parents=True)
+        (tmp_path / 'Acme' / '1002_Shaft').mkdir(parents=True)
+        module = SearchModule()
+        module._active_job_filter = {'1001'}
+
+        results = {os.path.relpath(r['path'], tmp_path): r for r in _legacy_results(tmp_path, 'acme')}
+
+        quote = results[os.path.join('Acme', 'Quotes', 'Q100 bracket')]
+        inside_quote = results[os.path.join('Acme', 'Quotes', 'Q100 bracket', 'drawings')]
+        inactive_job = results[os.path.join('Acme', '1002_Shaft')]
+        assert quote['is_quote'] and inside_quote['is_quote']
+        assert module._passes_active_filter(quote) is True
+        assert module._passes_active_filter(inside_quote) is True
+        assert module._passes_active_filter(inactive_job) is False
+
+    def test_quotes_container_itself_is_not_a_quote(self, tmp_path):
+        (tmp_path / 'Acme' / 'Quotes').mkdir(parents=True)
+        results = {os.path.relpath(r['path'], tmp_path): r for r in _legacy_results(tmp_path, 'quotes')}
+        assert results[os.path.join('Acme', 'Quotes')]['is_quote'] is False
+
+    def test_nested_quote_folder_path_setting_is_honored(self, tmp_path):
+        (tmp_path / 'Acme' / 'Sales' / 'Quotes' / 'Q200').mkdir(parents=True)
+        results = {
+            os.path.relpath(r['path'], tmp_path): r
+            for r in _legacy_results(tmp_path, 'q200', quote_folder_path='Sales/Quotes')
+        }
+        assert results[os.path.join('Acme', 'Sales', 'Quotes', 'Q200')]['is_quote'] is True

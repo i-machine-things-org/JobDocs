@@ -327,6 +327,17 @@ class SearchWorker(QThread):
 
     def _legacy_recursive_search(self, base_dir: str, prefix: str):
         """Recursively search all folders in legacy mode"""
+        # Quote folders live at <customer>/<quote_folder_path>/<quote> (see
+        # AppContext.find_quote_folders()). Anything at or below that depth
+        # is flagged is_quote, so Active Jobs Only lets it through the same
+        # way it lets labelled "[Quote]" results through in Strict mode --
+        # a legacy quote has no "[Quote]" label and its job number is just
+        # "(no job #)" (CodeRabbit, PR #360).
+        quote_parts = [
+            part.casefold()
+            for part in re.split(r'[\\/]+', self.app_context.get_setting('quote_folder_path', 'Quotes') or '')
+            if part
+        ]
         try:
             for root, dirs, files in os.walk(base_dir):
                 if self._is_cancelled:
@@ -378,6 +389,10 @@ class SearchWorker(QThread):
                     except OSError:
                         mod_time = datetime.now()
 
+                    is_quote = bool(quote_parts) and len(path_parts) > 1 + len(quote_parts) and [
+                        part.casefold() for part in path_parts[1:1 + len(quote_parts)]
+                    ] == quote_parts
+
                     result = {
                         'date': mod_time,
                         'customer': display_customer,
@@ -385,7 +400,8 @@ class SearchWorker(QThread):
                         'description': desc,
                         'drawings': drawings,
                         'po_number': '',
-                        'path': root
+                        'path': root,
+                        'is_quote': is_quote,
                     }
                     self.result_found.emit(result)
                     self.result_count += 1
@@ -1216,7 +1232,7 @@ class SearchModule(BaseModule):
         carry a sub-job letter suffix (e.g. '27173H') that JobBOSS's own
         Job field uses the same casing convention for.
         """
-        if result['customer'].startswith(_NON_JOB_RESULT_PREFIXES):
+        if result.get('is_quote') or result['customer'].startswith(_NON_JOB_RESULT_PREFIXES):
             return True
         return result['job_number'].strip().upper() in self._active_job_filter
 
