@@ -1923,9 +1923,13 @@ class ReportingModule(BaseModule):
                     continue
                 term_lower = terms[i].lower()
                 try:
+                    # isfile(), same as the indexed path's check: a folder
+                    # named like "DWG-A.pdf" must not be linked in place of
+                    # (or instead of) a real PDF (CodeRabbit, PR #360).
                     pdf_name = next(
                         (name for name in os.listdir(job_match['path'])
-                         if term_lower in name.lower() and name.lower().endswith('.pdf')),
+                         if term_lower in name.lower() and name.lower().endswith('.pdf')
+                         and os.path.isfile(os.path.join(job_match['path'], name))),
                         None,
                     )
                 except OSError:

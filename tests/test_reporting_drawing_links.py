@@ -415,3 +415,20 @@ def test_job_folder_fallback_never_uses_another_customers_folder(tmp_path):
 
     (acme_dir / 'DWG-A.pdf').write_bytes(b'%PDF-1.4 acme copy')
     assert mod._resolve_drawing_links(['30274A'], ['DWG-A'], ['Acme']) == [(acme_dir / 'DWG-A.pdf').as_uri()]
+
+
+def test_job_folder_fallback_skips_a_directory_named_like_a_pdf(tmp_path):
+    # CodeRabbit, PR #360: os.listdir() also returns directories, and one
+    # named "DWG-A.pdf" must never be linked as the drawing.
+    cf_root = tmp_path / 'customer_files'
+    job_dir = cf_root / 'Acme' / '30309_Bracket'
+    (job_dir / 'DWG-A.pdf').mkdir(parents=True)
+
+    ctx = _make_app_context(tmp_path, cf_root)
+    ctx.get_search_index().add_job('', 'Acme', '30309', 'Bracket', [], str(job_dir))
+
+    mod = _make_module(ctx)
+    assert mod._resolve_drawing_links(['30309'], ['DWG-A'], ['Acme']) == [None]
+
+    (job_dir / 'DWG-A rev2.pdf').write_bytes(b'%PDF-1.4 real file')
+    assert mod._resolve_drawing_links(['30309'], ['DWG-A'], ['Acme']) == [(job_dir / 'DWG-A rev2.pdf').as_uri()]
