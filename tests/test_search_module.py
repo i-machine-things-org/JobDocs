@@ -774,3 +774,29 @@ class TestClearSearchAndCleanupHandleActiveJobsWorker:
 
         assert module._active_jobs_epoch == 4
         module._active_jobs_worker.wait.assert_called_once_with(2000)
+
+
+class TestSearchFinishedCountsShownRows:
+    def test_status_counts_results_kept_by_the_active_filter_not_every_emitted_one(self):
+        # CodeRabbit, PR #360: SearchWorker counts everything it emits; with
+        # Active Jobs Only on, two matches where one is inactive must say
+        # "Found 1", matching the one row in the table.
+        module = _make_module()
+        module.search_results = []
+        module.search_table.rowCount.return_value = 0
+        module.search_table.currentRow.return_value = -1
+        module.search_progress = MagicMock()
+        module.search_btn = MagicMock()
+        module.cancel_btn = MagicMock()
+        module._naming_worker = None
+        module._apply_sort = MagicMock()
+        module._active_job_filter = {'1001'}
+        for job_number in ('1001', '1002'):
+            module._on_result_found({
+                'date': datetime(2026, 1, 1), 'customer': 'Acme', 'job_number': job_number,
+                'po_number': '', 'description': '', 'drawings': [],
+            })
+
+        module._on_search_finished(2)
+
+        module.search_status_label.setText.assert_called_with("Found 1 result(s)")

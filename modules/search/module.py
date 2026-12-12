@@ -1385,7 +1385,13 @@ class SearchModule(BaseModule):
         self.search_status_label.setText(status)
 
     def _on_search_finished(self, result_count: int):
-        """Slot called when search completes"""
+        """Slot called when search completes.
+
+        result_count is SearchWorker's own tally of every result it emitted,
+        including any _on_result_found() then dropped for Active Jobs Only;
+        the status line reports the rows actually shown instead (CodeRabbit,
+        PR #360).
+        """
         # Remember selected path so we can restore it after the table is rebuilt
         selected_row = self.search_table.currentRow()
         selected_path = (
@@ -1402,7 +1408,7 @@ class SearchModule(BaseModule):
             # Leave cancel_btn and the status label alone -- the naming
             # check is still using them.
             return
-        self.search_status_label.setText(f"Found {result_count} result(s)")
+        self.search_status_label.setText(f"Found {len(self.search_results)} result(s)")
         self.cancel_btn.hide()
 
     def clear_search(self):

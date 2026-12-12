@@ -104,6 +104,7 @@
 - **A control forced to a value by another mode must save the user's own value and restore it when the mode ends.** (CodeRabbit, PR #360) Customer-Facing Export forced "Exclude assembly sub-jobs" on, but turning it off left it on, so the next internal report silently dropped sub-jobs.
 - **QTextDocument rich text collapses a raw line feed into a space.** (CodeRabbit, PR #360) Multi-line cells in the PDF export ran together. HTML-escape first, then replace `\n` with `<br/>` so the break is markup, not escaped text.
 - **Every path that starts a new search must bump the staleness epoch, not just the one that starts the fetch.** (CodeRabbit, PR #360) Unchecking Active Jobs Only and pressing Enter ran an unfiltered search, then the old fetch landed and replaced it with filtered results.
+- **A status line's count must come from what's displayed, not from the producer's tally, once a consumer-side filter can drop results.** (CodeRabbit, PR #360) SearchWorker counted every emitted result, so Active Jobs Only showed one row but "Found 2 result(s)".
 
 ## Search / SQLite Index (JobDocs)
 
