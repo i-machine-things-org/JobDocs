@@ -1789,7 +1789,9 @@ class ReportingModule(BaseModule):
         to that row's own customer folder (CodeRabbit, PR #360): looking up
         "30274" for Acme's "30274A" must not land on a newer Beta folder that
         starts with the same digits. Without customers, a number whose
-        indexed folders span more than one customer stays unlinked. If the
+        indexed folders span more than one customer stays unlinked. A row
+        whose Customer cell is blank stays unlinked as well: its customer is
+        unknown, and an empty scope would search every customer. If the
         same Job ID shows on rows that resolve to different folders, that
         Job ID is left unlinked too, since the map is keyed by the text.
         """
@@ -1801,8 +1803,17 @@ class ReportingModule(BaseModule):
             self._index_customer_names(customers) if customers is not None else [''] * len(job_numbers)
         )
         keys_by_row: Dict[int, List[Tuple[str, str]]] = {}
+        # Job IDs shown on a row with a blank Customer cell. '' would run the
+        # lookup unscoped and could land on another customer's folder
+        # (CodeRabbit, PR #360), and the map is keyed by the Job ID text, so
+        # linking that ID for any row would link the blank row's cell too.
+        unknown_customer_values = set()
         for i, value in enumerate(job_numbers):
-            keys = _job_folder_lookup_keys(value, index_customers[i] if i < len(index_customers) else '')
+            customer = index_customers[i] if i < len(index_customers) else ''
+            if customers is not None and not customer:
+                unknown_customer_values.add(value)
+                continue
+            keys = _job_folder_lookup_keys(value, customer)
             if keys:
                 keys_by_row[i] = keys
         if not keys_by_row:
@@ -1828,7 +1839,7 @@ class ReportingModule(BaseModule):
             uris_by_value.setdefault(job_numbers[i], set()).add(uri)
         return {
             value: next(iter(uris)) for value, uris in uris_by_value.items()
-            if len(uris) == 1 and None not in uris
+            if len(uris) == 1 and None not in uris and value not in unknown_customer_values
         }
 
     def _resolve_drawing_links(
@@ -1906,7 +1917,15 @@ class ReportingModule(BaseModule):
             else (folder_customers[i], raw_customers[i])
             for i in range(row_count)
         ]
-        unique_pairs = {(c, terms[i]) for i in range(row_count) if terms[i] for c in lookup_customers[i]}
+        # A blank Customer cell (in a report that has the column) means the
+        # row's customer is unknown, not "any customer": an empty scope would
+        # run both lookups below unscoped and could link another customer's
+        # drawing (CodeRabbit, PR #360). Such rows stay unlinked.
+        unknown_customer = [customers is not None and not raw_customers[i] for i in range(row_count)]
+        unique_pairs = {
+            (c, terms[i]) for i in range(row_count)
+            if terms[i] and not unknown_customer[i] for c in lookup_customers[i]
+        }
         if not unique_pairs:
             return results
 
@@ -1931,7 +1950,7 @@ class ReportingModule(BaseModule):
         job_keys: Dict[int, List[Tuple[str, str]]] = {}
         for i in range(row_count):
             term = terms[i]
-            if not term or _indexed_path(i) is not None:
+            if not term or unknown_customer[i] or _indexed_path(i) is not None:
                 continue
             # Scoped to the row's own customer folder, same as
             # _resolve_job_links() (CodeRabbit, PR #360) -- an unscoped

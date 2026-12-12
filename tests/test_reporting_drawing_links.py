@@ -417,6 +417,32 @@ def test_job_folder_fallback_never_uses_another_customers_folder(tmp_path):
     assert mod._resolve_drawing_links(['30274A'], ['DWG-A'], ['Acme']) == [(acme_dir / 'DWG-A.pdf').as_uri()]
 
 
+@pytest.mark.parametrize('blank', ['', '   ', None])
+def test_blank_customer_never_links_another_customers_drawing(tmp_path, blank):
+    # CodeRabbit, PR #360: a blank Customer cell ran both the blueprints-index
+    # lookup and the job-folder fallback unscoped, so a row could link Beta's
+    # indexed PDF or the PDF in Beta's job folder.
+    cf_root = tmp_path / 'customer_files'
+    bp_root = tmp_path / 'blueprints'
+    bp_dir = bp_root / 'Beta'
+    bp_dir.mkdir(parents=True)
+    (bp_dir / 'DWG-B.pdf').write_bytes(b'%PDF-1.4 beta blueprint')
+    job_dir = cf_root / 'Beta' / '30274_Other'
+    job_dir.mkdir(parents=True)
+    (job_dir / 'DWG-A.pdf').write_bytes(b'%PDF-1.4 beta job-folder copy')
+
+    ctx = _make_app_context(tmp_path, cf_root, bp_root)
+    _insert_bp_file(ctx.get_search_index(), filename='DWG-B.pdf', dir_path=str(bp_dir), customer='Beta')
+    ctx.get_search_index().add_job('', 'Beta', '30274', 'Other', [], str(job_dir))
+
+    mod = _make_module(ctx)
+    # Unscoped (no customer column) both would link -- so the fixture can.
+    assert mod._resolve_drawing_links(['30274', '30274'], ['DWG-A', 'DWG-B']) == [
+        (job_dir / 'DWG-A.pdf').as_uri(), (bp_dir / 'DWG-B.pdf').as_uri(),
+    ]
+    assert mod._resolve_drawing_links(['30274', '30274'], ['DWG-A', 'DWG-B'], [blank, blank]) == [None, None]
+
+
 def test_job_folder_fallback_skips_a_directory_named_like_a_pdf(tmp_path):
     # CodeRabbit, PR #360: os.listdir() also returns directories, and one
     # named "DWG-A.pdf" must never be linked as the drawing.

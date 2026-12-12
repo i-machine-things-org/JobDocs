@@ -181,6 +181,25 @@ def test_without_customers_a_number_shared_by_two_customers_is_unlinked(tmp_path
     assert result == {}
 
 
+@pytest.mark.parametrize('blank', ['', '   ', None])
+def test_blank_customer_never_links_another_customers_folder(tmp_path, blank):
+    # CodeRabbit, PR #360: a blank Customer cell resolved to '', which ran
+    # the lookup unscoped -- with only Beta holding 30274, the row got Beta's
+    # folder. Its customer is unknown, so the cell stays plain text.
+    cf_root = tmp_path / 'customer_files'
+    beta_dir = cf_root / 'Beta' / '30274_Other'
+    beta_dir.mkdir(parents=True)
+    ctx = _make_app_context(tmp_path, cf_root)
+    ctx.get_search_index().add_job('', 'Beta', '30274', 'Other', [], str(beta_dir))
+
+    mod = _make_module(ctx)
+    assert mod._resolve_job_links(['30274']) == {'30274': Path(beta_dir).as_uri()}  # unscoped would link it
+    assert mod._resolve_job_links(['30274'], [blank]) == {}
+    # The map is keyed by Job ID text, so a known-customer row sharing the
+    # ID must not hand the blank row's cell a link either.
+    assert mod._resolve_job_links(['30274', '30274'], ['Beta', blank]) == {}
+
+
 def test_same_job_id_resolving_differently_on_two_rows_is_unlinked(tmp_path):
     # job_link_map is keyed by the displayed Job ID text, so it can hold only
     # one folder per Job ID -- if two rows disagree, linking either is a guess.
