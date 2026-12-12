@@ -327,6 +327,20 @@ class SearchWorker(QThread):
 
     def _legacy_recursive_search(self, base_dir: str, prefix: str):
         """Recursively search all folders in legacy mode"""
+        # Quote folders live at <customer>/<quote_folder_path>/<quote> (see
+        # AppContext.find_quote_folders()). Anything at or below that depth
+        # is flagged is_quote, so Active Jobs Only lets it through the same
+        # way it lets labelled "[Quote]" results through in Strict mode --
+        # a legacy quote has no "[Quote]" label and its job number is just
+        # "(no job #)" (CodeRabbit, PR #360). An empty (or ".") setting puts
+        # quotes directly under the customer folder, as find_quote_folders()
+        # reads it, so every customer subfolder counts -- the customer folder
+        # itself never does (CodeRabbit, PR #361).
+        quote_parts = [
+            part.casefold()
+            for part in re.split(r'[\\/]+', self.app_context.get_setting('quote_folder_path', 'Quotes') or '')
+            if part and part != '.'
+        ]
         try:
             for root, dirs, files in os.walk(base_dir):
                 if self._is_cancelled:
@@ -378,6 +392,10 @@ class SearchWorker(QThread):
                     except OSError:
                         mod_time = datetime.now()
 
+                    is_quote = len(path_parts) > 1 + len(quote_parts) and [
+                        part.casefold() for part in path_parts[1:1 + len(quote_parts)]
+                    ] == quote_parts
+
                     result = {
                         'date': mod_time,
                         'customer': display_customer,
@@ -385,7 +403,8 @@ class SearchWorker(QThread):
                         'description': desc,
                         'drawings': drawings,
                         'po_number': '',
-                        'path': root
+                        'path': root,
+                        'is_quote': is_quote,
                     }
                     self.result_found.emit(result)
                     self.result_count += 1
@@ -986,11 +1005,17 @@ class SearchModule(BaseModule):
                     "Settings > Advanced Settings."
                 )
                 return
-            self._start_active_jobs_fetch()
+            self._start_active_jobs_fetch(search_term)
             return
 
+        # An active-only fetch from before the checkbox was unchecked may
+        # still be in flight (Enter still reaches here while search_btn is
+        # disabled). Bump the epoch so its callback drops the delivery
+        # instead of replacing these unfiltered results with filtered ones
+        # (CodeRabbit, PR #360).
+        self._active_jobs_epoch += 1
         self._active_job_filter = None
-        self._execute_search()
+        self._execute_search(search_term)
 
     def _jobboss_settings(self) -> dict:
         """Collect the non-secret JobBOSS DB connection settings for the
@@ -1007,9 +1032,14 @@ class SearchModule(BaseModule):
             'jobboss_db_user': self.app_context.get_setting('jobboss_db_user', ''),
         }
 
-    def _start_active_jobs_fetch(self):
+    def _start_active_jobs_fetch(self, search_term: str):
         """Fetch JobBOSS's current Active job numbers on a background thread,
         then run the real search once they're in (_on_active_jobs_fetched).
+        search_term is the term perform_search() already validated; it rides
+        along to the callback so the search runs on what was submitted, not
+        on whatever the box holds when the fetch lands (CodeRabbit, PR #360:
+        erasing it mid-fetch used to bypass the 2-character check and run a
+        wildcard search).
         No cancel button here -- a single SELECT normally returns quickly,
         and pytds gives no mid-query interrupt hook to cancel cooperatively
         even if it didn't (same constraint as every other worker in this
@@ -1032,20 +1062,20 @@ class SearchModule(BaseModule):
         epoch = self._active_jobs_epoch
         self._active_jobs_worker = ActiveJobsWorker(self._jobboss_settings())
         self._active_jobs_worker.finished_ok.connect(
-            lambda job_numbers, e=epoch: self._on_active_jobs_fetched(job_numbers, e)
+            lambda job_numbers, e=epoch, t=search_term: self._on_active_jobs_fetched(job_numbers, e, t)
         )
         self._active_jobs_worker.error.connect(
             lambda msg, e=epoch: self._on_active_jobs_error(msg, e)
         )
         self._active_jobs_worker.start()
 
-    def _on_active_jobs_fetched(self, job_numbers: set, epoch: int):
+    def _on_active_jobs_fetched(self, job_numbers: set, epoch: int, search_term: str):
         """Slot for ActiveJobsWorker.finished_ok -- ignores a delivery already
         superseded by a newer search or a clear (see _active_jobs_epoch)."""
         if epoch != self._active_jobs_epoch:
             return
         self._active_job_filter = job_numbers
-        self._execute_search()
+        self._execute_search(search_term)
 
     def _on_active_jobs_error(self, message: str, epoch: int):
         """Slot for ActiveJobsWorker.error -- same staleness guard as
@@ -1056,7 +1086,7 @@ class SearchModule(BaseModule):
         self.search_status_label.setText("")
         self.show_error("Active Jobs Only", message)
 
-    def _execute_search(self):
+    def _execute_search(self, search_term: str):
         """Perform search — uses SQLite index when available, filesystem walk
         as fallback. self._active_job_filter (None = off) is applied inside
         _search_from_index() and _on_result_found().
@@ -1067,7 +1097,6 @@ class SearchModule(BaseModule):
         it at all -- nothing else would re-enable it in that case.
         """
         self.search_btn.setEnabled(True)
-        search_term = self.search_edit.text().strip().lower()
 
         self.search_table.setRowCount(0)
         self.search_results.clear()
@@ -1158,6 +1187,7 @@ class SearchModule(BaseModule):
         try:
             results = self._index.search_jobs(
                 term, search_customer, search_job, search_desc, search_drawing,
+                job_numbers=self._active_job_filter,
             )
             results += self._index.search_quotes(term, search_customer)
             if include_blueprints:
@@ -1205,9 +1235,19 @@ class SearchModule(BaseModule):
         carry a sub-job letter suffix (e.g. '27173H') that JobBOSS's own
         Job field uses the same casing convention for.
         """
-        if result['customer'].startswith(_NON_JOB_RESULT_PREFIXES):
+        if result.get('is_quote') or result['customer'].startswith(_NON_JOB_RESULT_PREFIXES):
             return True
-        return result['job_number'].strip().upper() in self._active_job_filter
+        job_number = result['job_number'].strip().upper()
+        if job_number in self._active_job_filter:
+            return True
+        # Search All Folders keeps the whole first "_"-separated part of a
+        # folder name as its job number, so "1001 - flange" stays exactly
+        # that, where Strict mode (and the index) parse the same folder as
+        # "1001". Parse it the Strict way before giving up on it
+        # (CodeRabbit, PR #360). The raw check above still comes first, for
+        # job numbers the folder parser can't produce (e.g. "AB-100").
+        parsed = _parse_job_folder(job_number)[0]
+        return bool(parsed) and parsed in self._active_job_filter
 
     # ==================== Sorting ====================
 
@@ -1379,7 +1419,13 @@ class SearchModule(BaseModule):
         self.search_status_label.setText(status)
 
     def _on_search_finished(self, result_count: int):
-        """Slot called when search completes"""
+        """Slot called when search completes.
+
+        result_count is SearchWorker's own tally of every result it emitted,
+        including any _on_result_found() then dropped for Active Jobs Only;
+        the status line reports the rows actually shown instead (CodeRabbit,
+        PR #360).
+        """
         # Remember selected path so we can restore it after the table is rebuilt
         selected_row = self.search_table.currentRow()
         selected_path = (
@@ -1396,7 +1442,7 @@ class SearchModule(BaseModule):
             # Leave cancel_btn and the status label alone -- the naming
             # check is still using them.
             return
-        self.search_status_label.setText(f"Found {result_count} result(s)")
+        self.search_status_label.setText(f"Found {len(self.search_results)} result(s)")
         self.cancel_btn.hide()
 
     def clear_search(self):
@@ -1423,12 +1469,14 @@ class SearchModule(BaseModule):
             self._naming_scan_id += 1
             self._naming_worker.cancel()
             self._naming_worker.wait()
-        if self._active_jobs_worker and self._active_jobs_worker.isRunning():
-            # No cancel() to call -- see _start_active_jobs_fetch()'s
-            # docstring -- so just bump the epoch (its callbacks drop a late
-            # delivery instead of resurrecting a search against UI state
-            # that's already been reset) and let it finish in the background.
-            self._active_jobs_epoch += 1
+        # No cancel() to call on the active-jobs worker -- see
+        # _start_active_jobs_fetch()'s docstring -- so bump the epoch (its
+        # callbacks drop a late delivery instead of resurrecting a search
+        # against UI state that's already been reset) and let it finish in
+        # the background. Bumped even when the worker has already stopped:
+        # its finished_ok/error delivery is queued to the GUI thread and can
+        # still be pending here (CodeRabbit, PR #360).
+        self._active_jobs_epoch += 1
 
         self.search_edit.clear()
         self.search_table.setRowCount(0)

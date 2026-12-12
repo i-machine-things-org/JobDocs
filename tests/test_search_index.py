@@ -7,7 +7,7 @@ import sqlite3
 import pytest
 
 from core.app_context import AppContext
-from core.search_index import SearchIndex
+from core.search_index import SearchIndex, _parse_job_folder
 
 
 def _make_index(tmp_path):
@@ -195,6 +195,82 @@ class TestFindBlueprintPdfs:
         _insert_bp_file(index, customer='Acme', filename='DWG-A.pdf', dir_path='C:/Blueprints/Acme')
         found = index.find_blueprint_pdfs([('', 'DWG-A')])
         assert found[('', 'DWG-A')] == {'path': os.path.join('C:/Blueprints/Acme', 'DWG-A.pdf')}
+
+
+class TestFindJobsByNumbers:
+    """CodeRabbit, PR #360: the batched job-folder lookup is scoped per
+    (customer, job_number) pair, like find_blueprint_pdfs() -- "newest folder
+    with this number" alone could pick another customer's folder.
+    """
+
+    def test_scopes_each_pair_to_its_own_customer(self, tmp_path):
+        index = _make_index(tmp_path)
+        index.add_job('', 'Acme', '30274', 'Frame', [], 'C:/CF/Acme/30274_Frame', mtime=1.0)
+        index.add_job('', 'Beta', '30274', 'Other', [], 'C:/CF/Beta/30274_Other', mtime=2.0)  # newer
+        found = index.find_jobs_by_numbers([('Acme', '30274'), ('Beta', '30274'), ('Gamma', '30274')])
+        assert found[('Acme', '30274')]['path'] == 'C:/CF/Acme/30274_Frame'
+        assert found[('Beta', '30274')]['path'] == 'C:/CF/Beta/30274_Other'
+        assert ('Gamma', '30274') not in found
+
+    def test_customer_comparison_ignores_case(self, tmp_path):
+        index = _make_index(tmp_path)
+        index.add_job('', 'Acme Corp', '30309', 'Bracket', [], 'C:/CF/Acme Corp/30309_Bracket')
+        assert ('ACME CORP', '30309') in index.find_jobs_by_numbers([('ACME CORP', '30309')])
+
+    def test_unscoped_lookup_refuses_a_number_shared_by_two_customers(self, tmp_path):
+        index = _make_index(tmp_path)
+        index.add_job('', 'Acme', '30274', 'Frame', [], 'C:/CF/Acme/30274_Frame', mtime=1.0)
+        index.add_job('', 'Beta', '30274', 'Other', [], 'C:/CF/Beta/30274_Other', mtime=2.0)
+        assert index.find_jobs_by_numbers([('', '30274')]) == {}
+
+    def test_unscoped_lookup_takes_the_newest_folder_of_a_single_customer(self, tmp_path):
+        index = _make_index(tmp_path)
+        index.add_job('', 'Acme', '30274', 'Frame', [], 'C:/CF/Acme/30274_Frame', mtime=1.0)
+        index.add_job('ITAR', 'Acme', '30274', 'Frame', [], 'C:/ITAR/Acme/30274_Frame', mtime=2.0)
+        found = index.find_jobs_by_numbers([('', '30274')])
+        assert found[('', '30274')] == {'customer': '[ITAR] Acme', 'path': 'C:/ITAR/Acme/30274_Frame'}
+
+    def test_empty_or_blank_input_returns_empty(self, tmp_path):
+        index = _make_index(tmp_path)
+        assert index.find_jobs_by_numbers([]) == {}
+        assert index.find_jobs_by_numbers([('Acme', ''), ('Acme', None)]) == {}
+
+
+class TestSearchJobsJobNumberFilter:
+    """CodeRabbit, PR #360: Active Jobs Only must be applied inside the
+    query, before LIMIT -- otherwise newer ineligible matches can fill the
+    limit and push every eligible job out."""
+
+    def _index_with_newer_inactive_matches(self, tmp_path, monkeypatch):
+        import core.search_index as search_index_module
+        monkeypatch.setattr(search_index_module, '_MAX_RESULTS', 2)
+        index = _make_index(tmp_path)
+        index.add_job('', 'Acme', '1001', 'Old active', [], 'C:/CF/Acme/1001', mtime=1.0)
+        index.add_job('', 'Acme', '1002', 'Newer', [], 'C:/CF/Acme/1002', mtime=2.0)
+        index.add_job('', 'Acme', '1003', 'Newest', [], 'C:/CF/Acme/1003', mtime=3.0)
+        return index
+
+    def test_eligible_job_older_than_the_limit_is_still_returned(self, tmp_path, monkeypatch):
+        index = self._index_with_newer_inactive_matches(tmp_path, monkeypatch)
+        results = index.search_jobs('acme', job_numbers={'1001'})
+        assert [r['job_number'] for r in results] == ['1001']
+
+    def test_without_a_filter_the_limit_still_applies(self, tmp_path, monkeypatch):
+        index = self._index_with_newer_inactive_matches(tmp_path, monkeypatch)
+        results = index.search_jobs('acme')
+        assert [r['job_number'] for r in results] == ['1003', '1002']
+
+    def test_match_ignores_case_and_keeps_sub_job_suffixes_distinct(self, tmp_path):
+        index = _make_index(tmp_path)
+        index.add_job('', 'Acme', '27173h', 'Sub', [], 'C:/CF/Acme/27173h', mtime=1.0)
+        index.add_job('', 'Acme', '27173', 'Parent', [], 'C:/CF/Acme/27173', mtime=2.0)
+        results = index.search_jobs('acme', job_numbers={'27173H'})
+        assert [r['job_number'] for r in results] == ['27173h']
+
+    def test_empty_filter_returns_nothing(self, tmp_path):
+        index = _make_index(tmp_path)
+        index.add_job('', 'Acme', '1001', 'Bracket', [], 'C:/CF/Acme/1001')
+        assert index.search_jobs('acme', job_numbers=set()) == []
 
 
 class TestIsPopulated:
@@ -698,7 +774,7 @@ class TestMigrationToV4AddsPoNumber:
         job_row = conn.execute("SELECT job_number, po_number FROM jobs").fetchone()
 
         assert 'po_number' in cols
-        assert version == 5
+        assert version == 6  # current schema
         assert cf_dirs_remaining == 0  # forced re-index so po_number gets backfilled
         assert job_row == ('12345', '')
 
@@ -749,7 +825,7 @@ class TestMigrationToV4AddsPoNumber:
             "SELECT COUNT(*) FROM indexed_dirs WHERE kind='cf'"
         ).fetchone()[0]
 
-        assert version == 5  # cascades on to v5 (path normalization), also current schema
+        assert version == 6  # cascades on through v5 (path normalization) to v6, the current schema
         assert cf_dirs_remaining == 0  # forced re-index despite column already existing
 
 
@@ -902,6 +978,63 @@ class TestMigrationToV5NormalizesPaths:
         dirs_remaining = conn.execute("SELECT COUNT(*) FROM indexed_dirs").fetchone()[0]
         job_row = conn.execute("SELECT job_number FROM jobs").fetchone()
 
-        assert version == 5
+        assert version == 6  # current schema
         assert dirs_remaining == 0  # forced re-index of both cf and bp
         assert job_row == ('12345',)  # existing job rows preserved, not wiped
+
+
+class TestParseJobFolderKeepsSubJobSuffix:
+    """CodeRabbit, PR #360: '27173H_Bracket' used to parse as job '27173' with
+    description 'H Bracket', so Active Jobs Only could never match JobBOSS's
+    own '27173H'."""
+
+    @pytest.mark.parametrize('dir_name, expected', [
+        ('27173H_Bracket', ('27173H', 'Bracket', [])),
+        ('27173H', ('27173H', '', [])),
+        ('30274AB-Frame', ('30274AB', 'Frame', [])),
+        ('27173H Bracket Assembly', ('27173H', 'Bracket Assembly', [])),
+        ('12345_Desc_DWG-A', ('12345', 'Desc', ['DWG', 'A'])),
+        ('12345 Bracket Assembly', ('12345', 'Bracket Assembly', [])),
+        ('12345-Shaft', ('12345', 'Shaft', [])),
+        ('1001 - flange', ('1001', 'flange', [])),
+        # No separator after the letters: still the plain digit run, not a
+        # suffix swallowed out of the description.
+        ('12345Bracket', ('12345', 'Bracket', [])),
+        ('12345AB3_Thing', ('12345', 'AB3 Thing', [])),
+        ('Misc', ('', 'Misc', [])),
+    ])
+    def test_parse(self, dir_name, expected):
+        assert _parse_job_folder(dir_name) == expected
+
+    def test_update_indexes_the_suffixed_job_number(self, tmp_path):
+        cf_root = tmp_path / 'customer_files'
+        (cf_root / 'Acme' / '27173H_Bracket').mkdir(parents=True)
+        index = _make_index(tmp_path)
+        index.update(cf_dirs=[('', str(cf_root))], bp_dirs=[], app_context=_make_app_context())
+
+        assert [r['job_number'] for r in index.search_jobs('bracket')] == ['27173H']
+        assert index.find_job_by_number('27173H') is not None
+        assert index.find_job_by_number('27173') is None
+
+
+class TestMigrationToV6ReparsesJobFolders:
+    def test_existing_v5_database_forces_a_cf_reindex_only(self, tmp_path):
+        # Rows indexed under the old parser hold '27173' for a '27173H_...'
+        # folder; only a cf re-index rewrites them. bp rows don't use the
+        # job-folder parser, so they're left alone.
+        db_path = tmp_path / 'search_index.db'
+        SearchIndex(db_path)
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute("INSERT INTO indexed_dirs (dir_path, prefix, kind, mtime, indexed_at)"
+                         " VALUES ('Z:/Acme', '', 'cf', 1.0, 1.0)")
+            conn.execute("INSERT INTO indexed_dirs (dir_path, prefix, kind, mtime, indexed_at)"
+                         " VALUES ('Z:/Blueprints/Acme', '', 'bp', 1.0, 1.0)")
+            conn.execute("PRAGMA user_version = 5")
+
+        SearchIndex(db_path)
+
+        with sqlite3.connect(str(db_path)) as conn:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            kinds = [row[0] for row in conn.execute("SELECT kind FROM indexed_dirs")]
+        assert version == 6
+        assert kinds == ['bp']

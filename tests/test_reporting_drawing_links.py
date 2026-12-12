@@ -13,6 +13,7 @@ directly via sqlite (same as tests/test_search_index.py's _insert_bp_file),
 since SearchIndex has no incremental add_bp_file() to call instead.
 """
 
+import json
 import os
 import sqlite3
 
@@ -23,7 +24,21 @@ pytest.importorskip("PyQt6")
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from core.app_context import AppContext  # noqa: E402
+from modules.reporting import module as reporting_module  # noqa: E402
 from modules.reporting.module import ReportingModule  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _isolated_alias_config_dir(tmp_path, monkeypatch):
+    """Drawing lookups resolve each row's customer through
+    customer_aliases.json under get_config_dir() -- point that at an empty
+    per-test dir so the real machine's aliases never leak in. Returns the
+    dir so a test can write its own aliases file.
+    """
+    config_dir = tmp_path / '_aliases_config'
+    config_dir.mkdir()
+    monkeypatch.setattr(reporting_module, 'get_config_dir', lambda: config_dir)
+    return config_dir
 
 
 def _make_app_context(tmp_path, cf_root, bp_root=None):
@@ -309,3 +324,155 @@ def test_cross_customer_match_is_refused(tmp_path):
     result = mod._resolve_drawing_links(['30309'], ['DWG-A'])
 
     assert result == [None]
+
+
+def test_confirmed_alias_scopes_the_lookup_to_the_real_folder_name(tmp_path, _isolated_alias_config_dir):
+    """CodeRabbit, PR #360: the index stores the real folder name and
+    compares it exactly, so scoping by the raw JobBOSS value ("FABCO SYS")
+    missed a drawing filed under the confirmed folder "Fabco Systems LLC".
+    """
+    cf_root = tmp_path / 'customer_files'
+    (cf_root / 'Fabco Systems LLC').mkdir(parents=True)
+    bp_root = tmp_path / 'blueprints'
+    drawing_dir = bp_root / 'Fabco Systems LLC'
+    drawing_dir.mkdir(parents=True)
+    (drawing_dir / 'DWG-A.pdf').write_bytes(b'%PDF-1.4 fake')
+    (_isolated_alias_config_dir / 'customer_aliases.json').write_text(
+        json.dumps({'FABCO SYS': 'Fabco Systems LLC'}), encoding='utf-8',
+    )
+
+    ctx = _make_app_context(tmp_path, cf_root, bp_root)
+    _insert_bp_file(ctx.get_search_index(), filename='DWG-A.pdf', dir_path=str(drawing_dir),
+                    customer='Fabco Systems LLC')
+
+    mod = _make_module(ctx)
+    result = mod._resolve_drawing_links(['10001'], ['DWG-A'], ['FABCO SYS'])
+
+    assert result == [(drawing_dir / 'DWG-A.pdf').as_uri()]
+
+
+def test_raw_customer_value_still_matches_a_blueprint_folder_named_like_it(tmp_path, _isolated_alias_config_dir):
+    # The customer-files folder resolves to the aliased name, but the
+    # blueprints tree kept a folder named exactly like the JobBOSS value --
+    # that match must survive the alias resolution above.
+    cf_root = tmp_path / 'customer_files'
+    (cf_root / 'Fabco Systems LLC').mkdir(parents=True)
+    bp_root = tmp_path / 'blueprints'
+    drawing_dir = bp_root / 'FABCO SYS'
+    drawing_dir.mkdir(parents=True)
+    (drawing_dir / 'DWG-A.pdf').write_bytes(b'%PDF-1.4 fake')
+    (_isolated_alias_config_dir / 'customer_aliases.json').write_text(
+        json.dumps({'FABCO SYS': 'Fabco Systems LLC'}), encoding='utf-8',
+    )
+
+    ctx = _make_app_context(tmp_path, cf_root, bp_root)
+    _insert_bp_file(ctx.get_search_index(), filename='DWG-A.pdf', dir_path=str(drawing_dir), customer='FABCO SYS')
+
+    mod = _make_module(ctx)
+    result = mod._resolve_drawing_links(['10001'], ['DWG-A'], ['FABCO SYS'])
+
+    assert result == [(drawing_dir / 'DWG-A.pdf').as_uri()]
+
+
+def test_resolved_customer_name_never_links_another_customers_drawing(tmp_path, _isolated_alias_config_dir):
+    cf_root = tmp_path / 'customer_files'
+    (cf_root / 'Fabco Systems LLC').mkdir(parents=True)
+    bp_root = tmp_path / 'blueprints'
+    beta_dir = bp_root / 'Beta'
+    beta_dir.mkdir(parents=True)
+    (beta_dir / 'DWG-A.pdf').write_bytes(b'%PDF-1.4 beta copy')
+    (_isolated_alias_config_dir / 'customer_aliases.json').write_text(
+        json.dumps({'FABCO SYS': 'Fabco Systems LLC'}), encoding='utf-8',
+    )
+
+    ctx = _make_app_context(tmp_path, cf_root, bp_root)
+    _insert_bp_file(ctx.get_search_index(), filename='DWG-A.pdf', dir_path=str(beta_dir), customer='Beta')
+
+    mod = _make_module(ctx)
+    result = mod._resolve_drawing_links(['10001'], ['DWG-A'], ['FABCO SYS'])
+
+    assert result == [None]
+
+
+def test_job_folder_fallback_never_uses_another_customers_folder(tmp_path):
+    """CodeRabbit, PR #360: the job-folder fallback looked up "30274" without
+    a customer and took the newest folder, so Acme's row could link the
+    drawing inside a newer Beta folder that starts with the same digits.
+    """
+    cf_root = tmp_path / 'customer_files'
+    acme_dir = cf_root / 'Acme' / '30274_Frame'
+    beta_dir = cf_root / 'Beta' / '30274_Other'
+    acme_dir.mkdir(parents=True)
+    beta_dir.mkdir(parents=True)
+    (beta_dir / 'DWG-A.pdf').write_bytes(b'%PDF-1.4 beta copy')
+
+    ctx = _make_app_context(tmp_path, cf_root)
+    ctx.get_search_index().add_job('', 'Acme', '30274', 'Frame', [], str(acme_dir), mtime=1.0)
+    ctx.get_search_index().add_job('', 'Beta', '30274', 'Other', [], str(beta_dir), mtime=2.0)
+
+    mod = _make_module(ctx)
+    assert mod._resolve_drawing_links(['30274A'], ['DWG-A'], ['Acme']) == [None]
+
+    (acme_dir / 'DWG-A.pdf').write_bytes(b'%PDF-1.4 acme copy')
+    assert mod._resolve_drawing_links(['30274A'], ['DWG-A'], ['Acme']) == [(acme_dir / 'DWG-A.pdf').as_uri()]
+
+
+@pytest.mark.parametrize('blank', ['', '   ', None])
+def test_blank_customer_never_links_another_customers_drawing(tmp_path, blank):
+    # CodeRabbit, PR #360: a blank Customer cell ran both the blueprints-index
+    # lookup and the job-folder fallback unscoped, so a row could link Beta's
+    # indexed PDF or the PDF in Beta's job folder.
+    cf_root = tmp_path / 'customer_files'
+    bp_root = tmp_path / 'blueprints'
+    bp_dir = bp_root / 'Beta'
+    bp_dir.mkdir(parents=True)
+    (bp_dir / 'DWG-B.pdf').write_bytes(b'%PDF-1.4 beta blueprint')
+    job_dir = cf_root / 'Beta' / '30274_Other'
+    job_dir.mkdir(parents=True)
+    (job_dir / 'DWG-A.pdf').write_bytes(b'%PDF-1.4 beta job-folder copy')
+
+    ctx = _make_app_context(tmp_path, cf_root, bp_root)
+    _insert_bp_file(ctx.get_search_index(), filename='DWG-B.pdf', dir_path=str(bp_dir), customer='Beta')
+    ctx.get_search_index().add_job('', 'Beta', '30274', 'Other', [], str(job_dir))
+
+    mod = _make_module(ctx)
+    # Unscoped (no customer column) both would link -- so the fixture can.
+    assert mod._resolve_drawing_links(['30274', '30274'], ['DWG-A', 'DWG-B']) == [
+        (job_dir / 'DWG-A.pdf').as_uri(), (bp_dir / 'DWG-B.pdf').as_uri(),
+    ]
+    assert mod._resolve_drawing_links(['30274', '30274'], ['DWG-A', 'DWG-B'], [blank, blank]) == [None, None]
+
+
+def test_job_folder_fallback_skips_a_directory_named_like_a_pdf(tmp_path):
+    # CodeRabbit, PR #360: os.listdir() also returns directories, and one
+    # named "DWG-A.pdf" must never be linked as the drawing.
+    cf_root = tmp_path / 'customer_files'
+    job_dir = cf_root / 'Acme' / '30309_Bracket'
+    (job_dir / 'DWG-A.pdf').mkdir(parents=True)
+
+    ctx = _make_app_context(tmp_path, cf_root)
+    ctx.get_search_index().add_job('', 'Acme', '30309', 'Bracket', [], str(job_dir))
+
+    mod = _make_module(ctx)
+    assert mod._resolve_drawing_links(['30309'], ['DWG-A'], ['Acme']) == [None]
+
+    (job_dir / 'DWG-A rev2.pdf').write_bytes(b'%PDF-1.4 real file')
+    assert mod._resolve_drawing_links(['30309'], ['DWG-A'], ['Acme']) == [(job_dir / 'DWG-A rev2.pdf').as_uri()]
+
+
+def test_job_folder_fallback_checks_the_sub_jobs_folder_then_its_parents(tmp_path):
+    cf_root = tmp_path / 'customer_files'
+    parent_dir = cf_root / 'Acme' / '30274_Frame'
+    sub_dir = cf_root / 'Acme' / '30274A_Bracket'
+    parent_dir.mkdir(parents=True)
+    sub_dir.mkdir(parents=True)
+    (parent_dir / 'DWG-P.pdf').write_bytes(b'%PDF-1.4 parent copy')
+    (sub_dir / 'DWG-S.pdf').write_bytes(b'%PDF-1.4 sub-job copy')
+    ctx = _make_app_context(tmp_path, cf_root)
+    ctx.get_search_index().add_job('', 'Acme', '30274', 'Frame', [], str(parent_dir), mtime=1.0)
+    ctx.get_search_index().add_job('', 'Acme', '30274A', 'Bracket', [], str(sub_dir), mtime=2.0)
+
+    mod = _make_module(ctx)
+    result = mod._resolve_drawing_links(['30274A', '30274A'], ['DWG-S', 'DWG-P'], ['Acme', 'Acme'])
+
+    assert result == [(sub_dir / 'DWG-S.pdf').as_uri(), (parent_dir / 'DWG-P.pdf').as_uri()]

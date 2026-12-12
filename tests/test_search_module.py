@@ -7,10 +7,13 @@ otherwise a failed query could be reported as "Found 0 result(s)", or (after
 the index is disabled following repeated failures) crash on None.is_fully_covered().
 """
 
+import os
 from datetime import datetime
 from unittest.mock import MagicMock, patch
 
-from modules.search.module import SearchModule
+import pytest
+
+from modules.search.module import SearchModule, SearchWorker
 
 
 def _make_module() -> SearchModule:
@@ -428,6 +431,23 @@ class TestPassesActiveFilter:
 
         assert module._passes_active_filter({'customer': '[ITAR] Acme', 'job_number': '27173H'}) is False
 
+    def test_legacy_job_number_with_trailing_text_is_parsed_before_matching(self):
+        # CodeRabbit, PR #360: Search All Folders reports "Acme/1001 - flange"
+        # as job_number "1001 - flange"; Strict parses the same folder as
+        # "1001". An active 1001 must survive either way.
+        module = SearchModule()
+        module._active_job_filter = {'1001'}
+
+        assert module._passes_active_filter({'customer': 'Acme', 'job_number': '1001 - flange'}) is True
+        assert module._passes_active_filter({'customer': 'Acme', 'job_number': '1002 - shaft'}) is False
+        assert module._passes_active_filter({'customer': 'Acme', 'job_number': '(no job #)'}) is False
+
+    def test_job_number_the_folder_parser_cannot_produce_still_matches_exactly(self):
+        module = SearchModule()
+        module._active_job_filter = {'AB-100'}
+
+        assert module._passes_active_filter({'customer': 'Acme', 'job_number': 'ab-100'}) is True
+
     def test_blueprint_result_always_passes(self):
         module = SearchModule()
         module._active_job_filter = set()  # empty -- would fail a real job check
@@ -462,6 +482,19 @@ class TestSearchFromIndexActiveFilter:
 
         assert result is True
         assert [r['job_number'] for r in module.search_results] == ['1001']
+
+    def test_active_set_is_passed_into_the_index_query(self):
+        # CodeRabbit, PR #360: the filter has to reach search_jobs() itself,
+        # ahead of its result limit, not just run over what came back.
+        module = _make_module()
+        module._index = MagicMock()
+        module._index.search_jobs.return_value = []
+        module._index.search_quotes.return_value = []
+        module._active_job_filter = {'1001'}
+
+        module._search_from_index('term', True, True, True, True, False)
+
+        assert module._index.search_jobs.call_args.kwargs['job_numbers'] == {'1001'}
 
     def test_filter_none_keeps_every_result(self):
         module = _make_module()
@@ -570,7 +603,41 @@ class TestPerformSearchActiveJobsGating:
         module.perform_search()
 
         assert module._active_job_filter is None
-        module._execute_search.assert_called_once()
+        module._execute_search.assert_called_once_with('acme')
+
+    def test_unchecked_search_invalidates_an_active_only_fetch_still_in_flight(self):
+        # CodeRabbit, PR #360: start an active-only search, uncheck the box,
+        # press Enter before the fetch lands -- the late delivery must not
+        # replace the unfiltered results with filtered ones.
+        module = _make_module_for_perform_search()
+        module._active_jobs_epoch = 5
+        stale_epoch = module._active_jobs_epoch  # what the in-flight fetch captured
+        module.search_active_only_check.isChecked.return_value = False
+
+        module.perform_search()
+        module._execute_search.reset_mock()
+        module._on_active_jobs_fetched({'1001'}, stale_epoch, 'acme')
+
+        assert module._active_job_filter is None
+        module._execute_search.assert_not_called()
+
+    def test_fetch_callback_runs_the_submitted_term_not_the_current_box_text(self):
+        # CodeRabbit, PR #360: perform_search() validates the term before
+        # the async fetch; erasing the box while it runs must not turn the
+        # callback into an empty-term (wildcard) search.
+        module = _make_module_for_perform_search()
+        module.search_active_only_check.isChecked.return_value = True
+        mock_worker_cls = MagicMock()
+        real_db_integration = SearchModule.perform_search.__globals__['db_integration']
+        with patch.object(real_db_integration, 'is_configured', return_value=True), \
+                patch.dict(SearchModule._start_active_jobs_fetch.__globals__, {'ActiveJobsWorker': mock_worker_cls}):
+            module.perform_search()
+
+        module.search_edit.text.return_value = ''  # user erased the box mid-fetch
+        delivered = mock_worker_cls.return_value.finished_ok.connect.call_args[0][0]
+        delivered({'1001'})
+
+        module._execute_search.assert_called_once_with('acme')
 
     def test_checkbox_checked_but_db_not_configured_shows_error_and_does_not_search(self):
         module = _make_module_for_perform_search()
@@ -637,7 +704,7 @@ class TestActiveJobsWorkerIsNeverWiredToDeleteLater:
         mock_worker_cls = MagicMock()
 
         with patch.dict(SearchModule._start_active_jobs_fetch.__globals__, {'ActiveJobsWorker': mock_worker_cls}):
-            module._start_active_jobs_fetch()
+            module._start_active_jobs_fetch('acme')
 
         mock_worker_cls.return_value.finished.connect.assert_not_called()
 
@@ -661,7 +728,7 @@ class TestActiveJobsEpochInvalidatesStaleDeliveries:
         module = self._module()
         module._active_jobs_epoch = 2
 
-        module._on_active_jobs_fetched({'1001'}, 1)
+        module._on_active_jobs_fetched({'1001'}, 1, 'acme')
 
         assert module._active_job_filter is None
         module._execute_search.assert_not_called()
@@ -670,10 +737,10 @@ class TestActiveJobsEpochInvalidatesStaleDeliveries:
         module = self._module()
         module._active_jobs_epoch = 2
 
-        module._on_active_jobs_fetched({'1001'}, 2)
+        module._on_active_jobs_fetched({'1001'}, 2, 'acme')
 
         assert module._active_job_filter == {'1001'}
-        module._execute_search.assert_called_once()
+        module._execute_search.assert_called_once_with('acme')
 
     def test_stale_error_delivery_is_dropped(self):
         module = self._module()
@@ -712,14 +779,32 @@ class TestClearSearchAndCleanupHandleActiveJobsWorker:
         assert module._active_jobs_epoch == 4
         module._active_jobs_worker.wait.assert_not_called()
 
-    def test_clear_search_leaves_epoch_alone_when_nothing_is_running(self):
+    def test_clear_search_bumps_epoch_even_after_the_worker_has_stopped(self):
+        # CodeRabbit, PR #360: the worker's finished_ok/error delivery is
+        # queued to the GUI thread, so it can still be pending after
+        # isRunning() goes False. Clear must invalidate it anyway, or the
+        # delivery starts an empty-term search after the reset.
+        module = _make_module_for_clear_search()
+        module._active_jobs_worker = MagicMock()
+        module._active_jobs_worker.isRunning.return_value = False
+        module._active_jobs_epoch = 3
+        module._execute_search = MagicMock()
+
+        module.clear_search()
+        module._on_active_jobs_fetched({'1001'}, 3, 'acme')
+
+        assert module._active_jobs_epoch == 4
+        assert module._active_job_filter is None
+        module._execute_search.assert_not_called()
+
+    def test_clear_search_with_no_worker_at_all_does_not_raise(self):
         module = _make_module_for_clear_search()
         module._active_jobs_worker = None
         module._active_jobs_epoch = 3
 
-        module.clear_search()  # must not raise
+        module.clear_search()
 
-        assert module._active_jobs_epoch == 3
+        assert module._active_jobs_epoch == 4
 
     def test_cleanup_bumps_epoch_and_waits_with_a_bound(self):
         # Unlike clear_search(), cleanup() runs at app/module teardown, where
@@ -740,3 +825,133 @@ class TestClearSearchAndCleanupHandleActiveJobsWorker:
 
         assert module._active_jobs_epoch == 4
         module._active_jobs_worker.wait.assert_called_once_with(2000)
+
+
+class TestSearchFinishedCountsShownRows:
+    def test_status_counts_results_kept_by_the_active_filter_not_every_emitted_one(self):
+        # CodeRabbit, PR #360: SearchWorker counts everything it emits; with
+        # Active Jobs Only on, two matches where one is inactive must say
+        # "Found 1", matching the one row in the table.
+        module = _make_module()
+        module.search_results = []
+        module.search_table.rowCount.return_value = 0
+        module.search_table.currentRow.return_value = -1
+        module.search_progress = MagicMock()
+        module.search_btn = MagicMock()
+        module.cancel_btn = MagicMock()
+        module._naming_worker = None
+        module._apply_sort = MagicMock()
+        module._active_job_filter = {'1001'}
+        for job_number in ('1001', '1002'):
+            module._on_result_found({
+                'date': datetime(2026, 1, 1), 'customer': 'Acme', 'job_number': job_number,
+                'po_number': '', 'description': '', 'drawings': [],
+            })
+
+        module._on_search_finished(2)
+
+        module.search_status_label.setText.assert_called_with("Found 1 result(s)")
+
+
+def _legacy_results(base_dir, term, quote_folder_path='Quotes'):
+    settings = {'quote_folder_path': quote_folder_path}
+    app_context = MagicMock(get_setting=lambda key, default=None: settings.get(key, default))
+    worker = SearchWorker(
+        dirs_to_search=[('', str(base_dir))], search_term=term, strict_mode=False,
+        search_customer=True, search_job=True, search_desc=True, search_drawing=True,
+        app_context=app_context,
+    )
+    results = []
+    worker.result_found.connect(results.append)
+    worker._legacy_search()
+    return results
+
+
+class TestLegacyQuotesSurviveActiveFilter:
+    """CodeRabbit, PR #360: Search All Folders emits Acme/Quotes/Q100 as
+    customer "Acme", job "(no job #)" -- no "[Quote]" label -- so Active Jobs
+    Only dropped it, though quotes are documented as unaffected."""
+
+    def test_quote_folder_and_its_contents_are_flagged_and_pass(self, tmp_path):
+        (tmp_path / 'Acme' / 'Quotes' / 'Q100 bracket' / 'drawings').mkdir(parents=True)
+        (tmp_path / 'Acme' / '1002_Shaft').mkdir(parents=True)
+        module = SearchModule()
+        module._active_job_filter = {'1001'}
+
+        results = {os.path.relpath(r['path'], tmp_path): r for r in _legacy_results(tmp_path, 'acme')}
+
+        quote = results[os.path.join('Acme', 'Quotes', 'Q100 bracket')]
+        inside_quote = results[os.path.join('Acme', 'Quotes', 'Q100 bracket', 'drawings')]
+        inactive_job = results[os.path.join('Acme', '1002_Shaft')]
+        assert quote['is_quote'] and inside_quote['is_quote']
+        assert module._passes_active_filter(quote) is True
+        assert module._passes_active_filter(inside_quote) is True
+        assert module._passes_active_filter(inactive_job) is False
+
+    def test_quotes_container_itself_is_not_a_quote(self, tmp_path):
+        (tmp_path / 'Acme' / 'Quotes').mkdir(parents=True)
+        results = {os.path.relpath(r['path'], tmp_path): r for r in _legacy_results(tmp_path, 'quotes')}
+        assert results[os.path.join('Acme', 'Quotes')]['is_quote'] is False
+
+    def test_nested_quote_folder_path_setting_is_honored(self, tmp_path):
+        (tmp_path / 'Acme' / 'Sales' / 'Quotes' / 'Q200').mkdir(parents=True)
+        results = {
+            os.path.relpath(r['path'], tmp_path): r
+            for r in _legacy_results(tmp_path, 'q200', quote_folder_path='Sales/Quotes')
+        }
+        assert results[os.path.join('Acme', 'Sales', 'Quotes', 'Q200')]['is_quote'] is True
+
+    @pytest.mark.parametrize('quote_folder_path', ['', '.'])
+    def test_empty_quote_folder_path_flags_quotes_under_the_customer(self, tmp_path, quote_folder_path):
+        # CodeRabbit, PR #361: with an empty setting, find_quote_folders()
+        # lists Acme/Q100 as a quote, but the legacy flag needed a non-empty
+        # path, so Search All Folders dropped it under Active Jobs Only.
+        (tmp_path / 'Acme' / 'Q100').mkdir(parents=True)
+        module = SearchModule()
+        module._active_job_filter = {'1001'}
+
+        results = {
+            os.path.relpath(r['path'], tmp_path): r
+            for r in _legacy_results(tmp_path, 'acme', quote_folder_path=quote_folder_path)
+        }
+
+        quote = results[os.path.join('Acme', 'Q100')]
+        assert quote['is_quote'] is True
+        assert module._passes_active_filter(quote) is True
+        assert results['Acme']['is_quote'] is False  # the customer folder itself never is
+
+
+class TestLegacyJobFolderSurvivesActiveFilter:
+    def test_free_form_legacy_job_folder_matches_its_active_job(self, tmp_path):
+        (tmp_path / 'Acme' / '1001 - flange').mkdir(parents=True)
+        module = SearchModule()
+        module._active_job_filter = {'1001'}
+
+        results = [r for r in _legacy_results(tmp_path, 'flange') if r['path'].endswith('1001 - flange')]
+
+        assert results and results[0]['job_number'] == '1001 - flange'  # legacy display is unchanged
+        assert module._passes_active_filter(results[0]) is True
+
+
+class TestStrictSearchKeepsSubJobSuffix:
+    def test_active_sub_job_folder_passes_the_filter(self, tmp_path):
+        # CodeRabbit, PR #360: the Strict live search used the same parser as
+        # the index, so '27173H_Bracket' came back as '27173' and an active
+        # 27173H was filtered out.
+        (tmp_path / 'Acme' / '27173H_Bracket').mkdir(parents=True)
+        app_context = MagicMock(is_readonly=MagicMock(return_value=False))
+        app_context.find_job_folders.return_value = []
+        app_context.find_quote_folders.return_value = []
+        worker = SearchWorker(
+            dirs_to_search=[('', str(tmp_path))], search_term='bracket', strict_mode=True,
+            search_customer=False, search_job=True, search_desc=True, search_drawing=True,
+            app_context=app_context,
+        )
+        results = []
+        worker.result_found.connect(results.append)
+        worker._strict_search()
+        module = SearchModule()
+        module._active_job_filter = {'27173H'}
+
+        assert [r['job_number'] for r in results] == ['27173H']
+        assert module._passes_active_filter(results[0]) is True

@@ -40,7 +40,10 @@ jobs:
 
           last_tag="$(git describe --tags --match 'v*' --abbrev=0 origin/master 2>/dev/null || true)"
           if [ -z "$last_tag" ]; then
-            last_tag_date="$(git log --reverse --format=%cI origin/master | head -1)"
+            # sed -n '1p' (not head -1): head exits after one line, and
+            # with pipefail the SIGPIPE that git log then gets on a long
+            # history fails the whole step (exit 141).
+            last_tag_date="$(git log --reverse --format=%cI origin/master | sed -n '1p')"
             range="origin/master"
             last_tag_label="the initial commit"
           else
@@ -135,7 +138,7 @@ jobs:
 
           </details>
 
-          Per CLAUDE.md Rule 6, tagging still needs an explicit human go/no-go -- this issue is the trigger to start that review, not an automatic release. Close this once a release is cut (or once you've decided to skip this cycle).
+          Per CLAUDE.md Rule 6, tagging still needs an explicit human go/no-go -- this issue is the trigger to start that review, not an automatic release. Leave this open until the release is cut -- the next daily check closes it automatically once a newer release is published. Closing it by hand does not skip the cycle: while 14+ days and unreleased commits remain, the next daily run files a new one.
           EOF
           )"
 
