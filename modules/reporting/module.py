@@ -21,7 +21,7 @@ import sqlite3
 import tempfile
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 from PyQt6.QtCore import QDate, QThread, pyqtSignal, QObject, QEvent, Qt, QTimer, QUrl
 from PyQt6.QtGui import QColor, QDesktopServices
 from PyQt6.QtWidgets import (
@@ -69,13 +69,29 @@ def _neutralize_formula_cell(value: str) -> str:
 # special float instead of leaving it as text.
 _SIMPLE_NUMBER_RE = re.compile(r'^-?\d+(\.\d+)?$')
 
-# A job folder on disk is only ever named starting with the plain digit run
-# of its job number (SearchIndex._parse_job_folder() uses this same regex) --
-# an assembly sub-component's own Job value (e.g. "30274A") has no folder of
-# its own, only its parent ("30274") does (see job_report.py's Assembly_Level
-# comment), so resolving a job-folder hyperlink always looks up this leading
-# digit run, never the full Job cell value verbatim.
+# The parent job number inside a Job cell value. An assembly sub-component
+# (e.g. "30274A") normally has no folder of its own, only its parent
+# ("30274") does (see job_report.py's Assembly_Level comment), so a job-folder
+# hyperlink falls back to this leading digit run. SearchIndex._parse_job_folder()
+# keeps a sub-job's suffix when such a folder does exist ("30274A_Frame" ->
+# "30274A"), so _job_folder_lookup_keys() tries the full value first.
 _JOB_NUMBER_PREFIX_RE = re.compile(r'^(\d+)')
+
+
+def _job_folder_lookup_keys(value: str, customer: str) -> List[Tuple[str, str]]:
+    """(customer, job_number) pairs to try, in order, for one Job cell: the
+    full value (a sub-job's own folder, if it has one), then its parent's
+    digit run. Empty when the value has no leading digits at all.
+    """
+    match = _JOB_NUMBER_PREFIX_RE.match(value or '')
+    if not match:
+        return []
+    base = match.group(1)
+    full = (value or '').strip()
+    keys = [(customer, full)] if full.upper() != base else []
+    keys.append((customer, base))
+    return keys
+
 
 _WORD_RE = re.compile(r'[A-Za-z0-9]+')
 
@@ -446,19 +462,24 @@ def _write_xlsx_report_sheet(ws, title_block: list, headers: list, data_rows: li
         if report_def and report_def.drawing_column in report_def.columns else None
     )
 
-    def _apply_link(col_idx: int, target: Optional[str]):
+    def _apply_link(sheet_row: int, col_idx: int, target: Optional[str]):
         if not target:
             return
-        link_cell = ws.cell(row=ws.max_row, column=col_idx + 1)
+        link_cell = ws.cell(row=sheet_row, column=col_idx + 1)
         link_cell.hyperlink = target
         link_cell.font = Font(color='0563C1', underline='single')
 
     ws.append(safe_headers)
     for row_idx, row in enumerate(data_rows):
         ws.append([_numeric_or_text(v) for v in row])
+        # The row just appended, computed once -- not ws.max_row, which
+        # scans every populated cell on each call (quadratic over a long
+        # export; CodeRabbit, PR #360) and also doesn't advance past an
+        # all-empty row (see the Department Average note below).
+        sheet_row = header_row_idx + 1 + row_idx
         if pct_eff_cols:
             for col_idx in pct_eff_cols:
-                ws.cell(row=ws.max_row, column=col_idx).number_format = _PCT_DISPLAY_FORMAT
+                ws.cell(row=sheet_row, column=col_idx).number_format = _PCT_DISPLAY_FORMAT
         # Any cell with an embedded line break (e.g. Job Report's Shipping
         # Instructions) needs Excel's own "Wrap Text" format to actually show
         # more than its first line -- an embedded "\n" alone just overflows
@@ -467,11 +488,11 @@ def _write_xlsx_report_sheet(ws, title_block: list, headers: list, data_rows: li
         # generic file needing to know which report/column that is.
         for col_idx, value in enumerate(row, start=1):
             if isinstance(value, str) and '\n' in value:
-                ws.cell(row=ws.max_row, column=col_idx).alignment = Alignment(wrap_text=True, vertical='top')
+                ws.cell(row=sheet_row, column=col_idx).alignment = Alignment(wrap_text=True, vertical='top')
         if job_col_idx is not None and job_link_map:
-            _apply_link(job_col_idx, job_link_map.get(row[job_col_idx]))
+            _apply_link(sheet_row, job_col_idx, job_link_map.get(row[job_col_idx]))
         if drawing_col_idx is not None and drawing_links is not None and row_idx < len(drawing_links):
-            _apply_link(drawing_col_idx, drawing_links[row_idx])
+            _apply_link(sheet_row, drawing_col_idx, drawing_links[row_idx])
 
     # Same row_highlight() flag as the on-screen report_table
     # (_on_report_rows) -- reapplied here from the exported string values
@@ -804,6 +825,10 @@ class ReportingModule(BaseModule):
         self._selected_employees = []
         self._last_department_split = False
         self._last_customer_facing = False
+        # The user's own "Exclude assembly sub-jobs" choice from just before
+        # Customer-Facing Export forced it on -- put back when that mode is
+        # turned off (None = nothing to restore).
+        self._exclude_assemblies_before_customer_facing: Optional[bool] = None
 
         self._db_ready = False
         self._connect_worker = None
@@ -817,6 +842,10 @@ class ReportingModule(BaseModule):
         self._last_report_type = None
         self._last_filters = {}
         self._last_generated_at = None
+        # Bumped every time _on_report_rows() replaces report_table + the
+        # _last_* metadata, so export_report() can tell if a report finished
+        # while one of its modal dialogs was open.
+        self._report_revision = 0
 
     def get_name(self) -> str:
         return "Reports (Beta)"
@@ -957,9 +986,18 @@ class ReportingModule(BaseModule):
         from visibly showing "unchecked" while that's happening, the same
         "don't silently ignore whatever's set" rule _update_filter_enabled_state
         already follows for the other filters.
+
+        Turning the mode off restores whatever the checkbox held before it
+        was forced on, so an internal report run afterward doesn't silently
+        drop sub-jobs the user never asked to exclude.
         """
         if checked:
+            if self._exclude_assemblies_before_customer_facing is None:
+                self._exclude_assemblies_before_customer_facing = self.exclude_assemblies_check.isChecked()
             self.exclude_assemblies_check.setChecked(True)
+        elif self._exclude_assemblies_before_customer_facing is not None:
+            self.exclude_assemblies_check.setChecked(self._exclude_assemblies_before_customer_facing)
+            self._exclude_assemblies_before_customer_facing = None
         self._update_filter_enabled_state(self.report_type_combo.currentText())
 
     def _report_columns(self, report_type: str) -> tuple:
@@ -1270,6 +1308,7 @@ class ReportingModule(BaseModule):
         self._last_filters = filters
         self._last_department_split = department_split
         self._last_customer_facing = customer_facing
+        self._report_revision += 1
 
         # report_type (the parameter, captured at generate_report() time),
         # not the live combo/field selection -- both can change while this
@@ -1426,6 +1465,15 @@ class ReportingModule(BaseModule):
             self.show_error("No Data", "Generate a report first before exporting")
             return
 
+        # Both dialogs below are modal and run Qt's event loop, so a report
+        # started earlier can finish while one is open and replace
+        # report_table + _last_* underneath this export. The file name and
+        # folder are picked from the report that was on screen when Export
+        # was clicked; writing a different report's rows to that path (e.g.
+        # an internal report into one customer's folder under a JD-<Customer>
+        # name) must never happen, so the export is abandoned instead.
+        revision_at_start = self._report_revision
+
         dialog = _ExportOptionsDialog(self._widget)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
@@ -1479,6 +1527,14 @@ class ReportingModule(BaseModule):
             stem, _, suffix = default_name.rpartition('.')
             temp_name = f"{stem}_{datetime.now().strftime('%H%M%S')}.{suffix}"
             file_path = str(Path(tempfile.gettempdir()) / temp_name)
+
+        if self._report_revision != revision_at_start:
+            self.show_error(
+                "Report Changed",
+                "A new report finished loading while the export dialog was open, so nothing was "
+                "exported. Check the report on screen, then export again.",
+            )
+            return
 
         try:
             getattr(self, self._EXPORT_METHODS_BY_FORMAT[fmt])(file_path)
@@ -1545,6 +1601,14 @@ class ReportingModule(BaseModule):
         def esc(value) -> str:
             return html.escape(str(value)) if value not in (None, "") else ""
 
+        def esc_cell(value) -> str:
+            # Qt's rich-text layout turns a raw line feed into a space, which
+            # ran multi-line cells (Shipping Instructions, Notes) together
+            # (CodeRabbit, PR #360). <br/> is added after escaping so it
+            # stays markup rather than becoming literal text.
+            text = esc(value).replace('\r\n', '\n').replace('\r', '\n')
+            return text.replace('\n', '<br/>')
+
         title_block = self._export_title_block()
         headers, data_rows = self._export_table_rows()
         report_def = self._effective_report_def()
@@ -1595,7 +1659,7 @@ class ReportingModule(BaseModule):
                 # same "flag this value" treatment as shop-schedule's print
                 # layout (its .overdue class) rather than JobDocs' prior look.
                 extra = ' color:#cc0000; font-weight:bold;' if (row_idx, col_idx) in highlighted_cells else ''
-                cells.append(f'<td style="{self._PDF_TD_STYLE}{extra}">{esc(value)}</td>')
+                cells.append(f'<td style="{self._PDF_TD_STYLE}{extra}">{esc_cell(value)}</td>')
             parts.append('<tr>' + ''.join(cells) + '</tr>')
         parts.append('</table>')
 
@@ -1643,26 +1707,31 @@ class ReportingModule(BaseModule):
 
         uses_total_rows = bool(report_def and report_def.uses_employee_total_rows)
 
+        # 'customer' scopes both the job-folder and the blueprints-index
+        # lookups to each row's own customer (CodeRabbit, PR #357/#360) --
+        # None (not a missing/empty column) when the report type has no
+        # customer column at all, so both fall back to their unscoped
+        # behavior rather than erroring.
+        customer_col_idx = (
+            report_def.columns.index('customer')
+            if report_def is not None and 'customer' in report_def.columns else None
+        )
+        row_customers = [row[customer_col_idx] for row in data_rows] if customer_col_idx is not None else None
+
         job_link_map: Dict[str, str] = {}
         if report_def is not None and report_def.job_number_column in report_def.columns:
             job_col_idx = report_def.columns.index(report_def.job_number_column)
-            job_link_map = self._resolve_job_links([row[job_col_idx] for row in data_rows])
+            job_link_map = self._resolve_job_links([row[job_col_idx] for row in data_rows], row_customers)
 
         drawing_links: Optional[List[Optional[str]]] = None
         if (report_def is not None and report_def.drawing_column in report_def.columns
                 and report_def.job_number_column in report_def.columns):
             drawing_col_idx = report_def.columns.index(report_def.drawing_column)
             job_col_idx = report_def.columns.index(report_def.job_number_column)
-            # 'customer' scopes the blueprints-index lookup to each row's own
-            # customer (CodeRabbit follow-up, PR #357, discussion_r4894150639)
-            # -- None (not a missing/empty column) when the report type has
-            # no customer column at all, so _resolve_drawing_links() falls
-            # back to its old unscoped behavior rather than erroring.
-            customer_col_idx = report_def.columns.index('customer') if 'customer' in report_def.columns else None
             drawing_links = self._resolve_drawing_links(
                 [row[job_col_idx] for row in data_rows],
                 [row[drawing_col_idx] for row in data_rows],
-                [row[customer_col_idx] for row in data_rows] if customer_col_idx is not None else None,
+                row_customers,
             )
 
         wb = Workbook()
@@ -1703,7 +1772,7 @@ class ReportingModule(BaseModule):
 
         wb.save(file_path)
 
-    def _resolve_job_links(self, job_numbers: List[str]) -> Dict[str, str]:
+    def _resolve_job_links(self, job_numbers: List[str], customers: Optional[List[str]] = None) -> Dict[str, str]:
         """Map each raw Job ID cell value to a file:// URI for its job folder,
         for _write_xlsx_report_sheet() to turn into a clickable hyperlink.
 
@@ -1715,35 +1784,63 @@ class ReportingModule(BaseModule):
         see _JOB_NUMBER_PREFIX_RE. A resolved path is also confirmed to still
         exist on disk before being linked, since the index can lag a folder
         that was since renamed or moved.
+
+        customers (parallel to job_numbers, one per row) scopes each lookup
+        to that row's own customer folder (CodeRabbit, PR #360): looking up
+        "30274" for Acme's "30274A" must not land on a newer Beta folder that
+        starts with the same digits. Without customers, a number whose
+        indexed folders span more than one customer stays unlinked. A row
+        whose Customer cell is blank stays unlinked as well: its customer is
+        unknown, and an empty scope would search every customer. If the
+        same Job ID shows on rows that resolve to different folders, that
+        Job ID is left unlinked too, since the map is keyed by the text.
         """
         search_index = self.app_context.get_search_index()
         if search_index is None or not search_index.is_populated():
             return {}
 
-        base_by_value: Dict[str, str] = {}
-        for value in job_numbers:
-            match = _JOB_NUMBER_PREFIX_RE.match(value or '')
-            if match:
-                base_by_value[value] = match.group(1)
-        if not base_by_value:
+        index_customers = (
+            self._index_customer_names(customers) if customers is not None else [''] * len(job_numbers)
+        )
+        keys_by_row: Dict[int, List[Tuple[str, str]]] = {}
+        # Job IDs shown on a row with a blank Customer cell. '' would run the
+        # lookup unscoped and could land on another customer's folder
+        # (CodeRabbit, PR #360), and the map is keyed by the Job ID text, so
+        # linking that ID for any row would link the blank row's cell too.
+        unknown_customer_values = set()
+        for i, value in enumerate(job_numbers):
+            customer = index_customers[i] if i < len(index_customers) else ''
+            if customers is not None and not customer:
+                unknown_customer_values.add(value)
+                continue
+            keys = _job_folder_lookup_keys(value, customer)
+            if keys:
+                keys_by_row[i] = keys
+        if not keys_by_row:
             return {}
 
         try:
-            found = search_index.find_jobs_by_numbers(list(set(base_by_value.values())))
+            found = search_index.find_jobs_by_numbers(list({k for keys in keys_by_row.values() for k in keys}))
         except sqlite3.Error as exc:
             self.log_message(f"Reporting: job folder link lookup failed ({type(exc).__name__})")
             return {}
 
-        job_link_map = {}
-        for value, base in base_by_value.items():
-            match = found.get(base)
-            if not match or not os.path.isdir(match['path']):
-                continue
-            try:
-                job_link_map[value] = Path(match['path']).as_uri()
-            except ValueError:
-                continue
-        return job_link_map
+        uris_by_value: Dict[str, set] = {}
+        for i, keys in keys_by_row.items():
+            uri = None
+            for key in keys:
+                match = found.get(key)
+                if match and os.path.isdir(match['path']):
+                    try:
+                        uri = Path(match['path']).as_uri()
+                    except ValueError:
+                        uri = None
+                    break
+            uris_by_value.setdefault(job_numbers[i], set()).add(uri)
+        return {
+            value: next(iter(uris)) for value, uris in uris_by_value.items()
+            if len(uris) == 1 and None not in uris and value not in unknown_customer_values
+        }
 
     def _resolve_drawing_links(
         self, job_numbers: List[str], drawings: List[str], customers: Optional[List[str]] = None,
@@ -1806,10 +1903,29 @@ class ReportingModule(BaseModule):
             return results
 
         terms = [(d or '').strip() for d in drawings]
-        customer_values = (
+        raw_customers = (
             [(c or '').strip() for c in customers] if customers is not None else [''] * row_count
         )
-        unique_pairs = {(customer_values[i], terms[i]) for i in range(row_count) if terms[i]}
+        # The confirmed folder name first, then the raw JobBOSS value: the
+        # blueprints tree can still have a folder named exactly like the
+        # JobBOSS value even when the customer-files folder resolves to a
+        # different (aliased/abbreviated) name. Both identify the row's own
+        # customer, so neither can link another customer's drawing.
+        folder_customers = self._index_customer_names(raw_customers) if customers is not None else raw_customers
+        lookup_customers = [
+            (folder_customers[i],) if folder_customers[i] == raw_customers[i]
+            else (folder_customers[i], raw_customers[i])
+            for i in range(row_count)
+        ]
+        # A blank Customer cell (in a report that has the column) means the
+        # row's customer is unknown, not "any customer": an empty scope would
+        # run both lookups below unscoped and could link another customer's
+        # drawing (CodeRabbit, PR #360). Such rows stay unlinked.
+        unknown_customer = [customers is not None and not raw_customers[i] for i in range(row_count)]
+        unique_pairs = {
+            (c, terms[i]) for i in range(row_count)
+            if terms[i] and not unknown_customer[i] for c in lookup_customers[i]
+        }
         if not unique_pairs:
             return results
 
@@ -1820,9 +1936,10 @@ class ReportingModule(BaseModule):
             found = {}
 
         def _indexed_path(i: int) -> Optional[str]:
-            match = found.get((customer_values[i], terms[i]))
-            if match and os.path.isfile(match['path']):
-                return match['path']
+            for customer in lookup_customers[i]:
+                match = found.get((customer, terms[i]))
+                if match and os.path.isfile(match['path']):
+                    return match['path']
             return None
 
         # Only rows whose indexed match is missing or stale (deleted since
@@ -1830,40 +1947,51 @@ class ReportingModule(BaseModule):
         # match always wins. Each row is checked against its OWN job's
         # folder independently (no shared dict keyed by term), so two jobs
         # sharing a Drawing value never suppress each other.
-        job_bases: Dict[int, str] = {}
+        job_keys: Dict[int, List[Tuple[str, str]]] = {}
         for i in range(row_count):
             term = terms[i]
-            if not term or _indexed_path(i) is not None:
+            if not term or unknown_customer[i] or _indexed_path(i) is not None:
                 continue
-            match = _JOB_NUMBER_PREFIX_RE.match(job_numbers[i] or '') if i < len(job_numbers) else None
-            if match:
-                job_bases[i] = match.group(1)
+            # Scoped to the row's own customer folder, same as
+            # _resolve_job_links() (CodeRabbit, PR #360) -- an unscoped
+            # number could land on another customer's folder and link that
+            # customer's PDF. A sub-job's own folder is tried before its
+            # parent's (see _job_folder_lookup_keys()).
+            keys = _job_folder_lookup_keys(job_numbers[i], folder_customers[i]) if i < len(job_numbers) else []
+            if keys:
+                job_keys[i] = keys
 
-        if job_bases:
+        if job_keys:
             # Batched into one find_jobs_by_numbers() call rather than one
             # connection per row, same reasoning as _resolve_job_links().
             try:
-                job_matches = search_index.find_jobs_by_numbers(list(set(job_bases.values())))
+                job_matches = search_index.find_jobs_by_numbers(list({k for keys in job_keys.values() for k in keys}))
             except sqlite3.Error:
                 job_matches = {}
-            for i, base in job_bases.items():
-                job_match = job_matches.get(base)
-                if not job_match or not os.path.isdir(job_match['path']):
-                    continue
+            for i, keys in job_keys.items():
                 term_lower = terms[i].lower()
-                try:
-                    pdf_name = next(
-                        (name for name in os.listdir(job_match['path'])
-                         if term_lower in name.lower() and name.lower().endswith('.pdf')),
-                        None,
-                    )
-                except OSError:
-                    continue
-                if pdf_name:
-                    try:
-                        results[i] = Path(os.path.join(job_match['path'], pdf_name)).as_uri()
-                    except ValueError:
+                for key in keys:
+                    job_match = job_matches.get(key)
+                    if not job_match or not os.path.isdir(job_match['path']):
                         continue
+                    try:
+                        # isfile(), same as the indexed path's check: a
+                        # folder named like "DWG-A.pdf" must not be linked in
+                        # place of a real PDF (CodeRabbit, PR #360).
+                        pdf_name = next(
+                            (name for name in os.listdir(job_match['path'])
+                             if term_lower in name.lower() and name.lower().endswith('.pdf')
+                             and os.path.isfile(os.path.join(job_match['path'], name))),
+                            None,
+                        )
+                    except OSError:
+                        continue
+                    if pdf_name:
+                        try:
+                            results[i] = Path(os.path.join(job_match['path'], pdf_name)).as_uri()
+                        except ValueError:
+                            pass
+                        break
 
         for i in range(row_count):
             if results[i] is not None:
@@ -1902,10 +2030,95 @@ class ReportingModule(BaseModule):
         try:
             with open(alias_file, 'r', encoding='utf-8') as f:
                 aliases = json.load(f)
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError) as exc:
+            # ValueError covers both json.JSONDecodeError and a file that
+            # isn't valid UTF-8 (UnicodeDecodeError) -- either way, carry on
+            # without aliases rather than failing the export.
             self.log_message(f"Reporting: couldn't read customer_aliases.json ({type(exc).__name__})")
             return {}
-        return aliases if isinstance(aliases, dict) else {}
+        if not isinstance(aliases, dict):
+            return {}
+        # A hand-edited entry like {"ACME": 1} is dropped here so that
+        # customer falls through to folder matching instead of crashing
+        # _customer_reports_dir() on alias_target.strip().
+        return {key: value for key, value in aliases.items() if isinstance(value, str)}
+
+    def _customer_folder_entries(self) -> List[Tuple[str, str]]:
+        """(folder_name, cf_dir) for every customer folder directly under
+        customer_files_dir and itar_customer_files_dir -- the candidate set
+        _customer_folder_candidates() matches a JobBOSS customer value
+        against. Listed once per export, not once per row.
+        """
+        entries: List[Tuple[str, str]] = []
+        for is_itar in (False, True):
+            _blueprints_dir, cf_dir = self.app_context.get_directories(is_itar)
+            if not cf_dir or not os.path.isdir(cf_dir):
+                continue
+            try:
+                names = [e for e in os.listdir(cf_dir) if os.path.isdir(os.path.join(cf_dir, e))]
+            except OSError:
+                continue
+            entries.extend((e, cf_dir) for e in names)
+        return entries
+
+    def _customer_folder_candidates(
+        self, customer: str, entries: Optional[List[Tuple[str, str]]] = None,
+        aliases: Optional[Dict[str, str]] = None,
+    ) -> List[Tuple[str, str]]:
+        """Every (folder_name, cf_dir) the JobBOSS customer value matches at
+        the most confident level that matches anything at all, across BOTH
+        roots together: a confirmed alias, then a case/whitespace-
+        insensitive exact match, then a word-prefix abbreviation -- the
+        last only when every candidate is the same folder name, so a short
+        value that could abbreviate two different customers stays
+        unresolved. See _customer_reports_dir() for why each level exists.
+
+        More than one entry back means the same name sits under both roots
+        (or twice on a case-sensitive filesystem): one customer for naming
+        purposes, but no single folder. Pass entries/aliases when resolving
+        many values in a row, so the roots and alias file are read once.
+        """
+        if entries is None:
+            entries = self._customer_folder_entries()
+        if aliases is None:
+            aliases = self._load_customer_aliases()
+        alias_target = aliases.get(customer.strip().upper())
+        alias_target_normalized = alias_target.strip().casefold() if alias_target else None
+        if alias_target_normalized:
+            found = [(e, d) for e, d in entries if e.strip().casefold() == alias_target_normalized]
+            if found:
+                return found
+        normalized_target = customer.strip().casefold()
+        found = [(e, d) for e, d in entries if e.strip().casefold() == normalized_target]
+        if found:
+            return found
+        customer_words = _WORD_RE.findall(customer)
+        found = [(e, d) for e, d in entries if _is_customer_word_prefix_match(customer_words, e)]
+        if len({e.strip().casefold() for e, _d in found}) == 1:
+            return found
+        return []
+
+    def _index_customer_names(self, customers: List[str]) -> List[str]:
+        """Per row, the customer folder name the search index files that
+        row's JobBOSS customer value under -- the confirmed folder from
+        _customer_folder_candidates() (alias, exact, or unique
+        abbreviation), or the stripped raw value when nothing resolves.
+        The index stores real folder names (jobs.customer/bp_files.customer)
+        and compares them exactly, so a raw value like "FABCO SYS" would
+        never match "Fabco Systems LLC" (CodeRabbit, PR #360). Resolved
+        once per distinct value.
+        """
+        entries = self._customer_folder_entries()
+        aliases = self._load_customer_aliases()
+        resolved: Dict[str, str] = {}
+        names = []
+        for raw in customers:
+            value = (raw or '').strip()
+            if value not in resolved:
+                candidates = self._customer_folder_candidates(value, entries, aliases) if value else []
+                resolved[value] = candidates[0][0] if candidates else value
+            names.append(resolved[value])
+        return names
 
     def _customer_reports_dir(self, customer: str) -> Optional[str]:
         """The customer's own "Reports" subfolder under customer_files_dir
@@ -1945,51 +2158,15 @@ class ReportingModule(BaseModule):
         path-containment check needed the way joining raw free text
         directly would require.
         """
-        normalized_target = customer.strip().casefold()
-        customer_words = _WORD_RE.findall(customer)
-        alias_target = self._load_customer_aliases().get(customer.strip().upper())
-        alias_target_normalized = alias_target.strip().casefold() if alias_target else None
-
-        # Collect entries from BOTH roots before matching, then apply the
-        # alias/exact/unique-prefix precedence across the combined set --
-        # not per root. (CodeRabbit, PR #357) The old per-root loop
-        # returned on whichever root it checked first (standard, then ITAR)
-        # as soon as THAT root alone produced any match, even a low-
-        # confidence prefix guess -- so a standard-root abbreviation
-        # candidate could win over a higher-confidence alias/exact match
-        # that only exists in the ITAR root. It also let two different
-        # single-candidate prefix matches (one per root) each pass their
-        # own root's "exactly one candidate" uniqueness check, when
-        # combined across both roots the customer value is genuinely
-        # ambiguous between two different real folders -- exactly the case
-        # this heuristic exists to refuse (see this method's own docstring).
-        all_entries: list[tuple[str, str]] = []  # (entry_name, cf_dir)
-        for is_itar in (False, True):
-            _blueprints_dir, cf_dir = self.app_context.get_directories(is_itar)
-            if not cf_dir or not os.path.isdir(cf_dir):
-                continue
-            try:
-                entries = [e for e in os.listdir(cf_dir) if os.path.isdir(os.path.join(cf_dir, e))]
-            except OSError:
-                continue
-            all_entries.extend((e, cf_dir) for e in entries)
-
-        match = None
-        match_cf_dir = None
-        if alias_target_normalized:
-            found = next(((e, d) for e, d in all_entries if e.strip().casefold() == alias_target_normalized), None)
-            if found:
-                match, match_cf_dir = found
-        if match is None:
-            found = next(((e, d) for e, d in all_entries if e.strip().casefold() == normalized_target), None)
-            if found:
-                match, match_cf_dir = found
-        if match is None:
-            candidates = [(e, d) for e, d in all_entries if _is_customer_word_prefix_match(customer_words, e)]
-            if len(candidates) == 1:
-                match, match_cf_dir = candidates[0]
-        if match is None:
+        candidates = self._customer_folder_candidates(customer)
+        if len(candidates) != 1:
+            # Nothing matched, or two real folders matched at the same
+            # confidence -- e.g. an "Acme" under both the standard and the
+            # ITAR root (CodeRabbit, PR #360). A report row carries no ITAR
+            # flag to choose between them, and listing order must not
+            # choose either, so leave the Save dialog at its normal location.
             return None
+        match, match_cf_dir = candidates[0]
 
         reports_dir = os.path.join(match_cf_dir, match, 'Reports')
         try:

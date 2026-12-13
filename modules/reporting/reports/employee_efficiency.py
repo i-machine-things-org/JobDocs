@@ -970,9 +970,12 @@ def _fetch_summary(settings: Dict[str, Any], filters: Dict[str, Any]) -> List[Di
 # off past the data columns entirely.
 _FORMULA_FOOTER = [
     "Adj Hrs = Est Hrs x (own Act Hrs / total Act Hrs on that op, all employees) once",
-    "an op is done, Run has started, or the group's hours exceed the estimate --",
-    "otherwise a still-in-progress, under-budget op uses raw own hours instead.",
-    "Some per-part Run ops use an equal split instead (Est Hrs / # contributors).",
+    "an op is done (Setup: or Run has started). While still in progress, only the share",
+    "of Est Hrs matching the logged % complete or qty run counts (e.g. 50% done:",
+    "Est Hrs x 50% x own/total); with neither logged, raw own hours are used while the",
+    "group is under the estimate, and the full Est Hrs share once it's over.",
+    "Some per-part Run ops split equally instead: Est Hrs / # contributors once done,",
+    "or Est per part x qty run / # contributors while in progress.",
     "% Eff = Adj Hrs / own Act Hrs x 100",
     "Setup and Run are scored separately, never combined. Run = JobBOSS's official score.",
     "Blank Adj Hrs / % Eff = not scoreable (no comparable hours, or a JobBOSS exclusion).",

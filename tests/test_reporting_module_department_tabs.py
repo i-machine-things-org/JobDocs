@@ -283,6 +283,33 @@ def test_job_and_drawing_links_both_apply_independently_in_the_same_row():
     assert desc_cell.hyperlink is None
 
 
+def test_links_and_wrapping_land_on_each_rows_own_sheet_row():
+    # Guard for computing each appended row's index directly instead of
+    # re-reading ws.max_row per cell (CodeRabbit, PR #360): every row's
+    # styling must still land on that row, across several data rows.
+    report_def = _report_def(
+        columns=('job', 'drawing', 'description'), headers=['Job', 'Drawing', 'Description'],
+        job_number_column='job', drawing_column='drawing',
+    )
+    wb = Workbook()
+    ws = wb.active
+    _write_xlsx_report_sheet(
+        ws, title_block=[['Title'], []], headers=report_def.headers,
+        data_rows=[['10001', 'DWG-A', 'one'], ['10002', 'DWG-B', 'two\nlines'], ['10003', 'DWG-C', 'three']],
+        report_def=report_def,
+        job_link_map={'10001': 'file:///J/10001', '10003': 'file:///J/10003'},
+        drawing_links=[None, 'file:///B/DWG-B.pdf', None],
+    )
+    # title (row 1), spacer (row 2), headers (row 3), data rows 4-6
+    assert ws['A4'].hyperlink.target == 'file:///J/10001'
+    assert ws['A5'].hyperlink is None
+    assert ws['A6'].hyperlink.target == 'file:///J/10003'
+    assert ws['B5'].hyperlink.target == 'file:///B/DWG-B.pdf'
+    assert ws['B4'].hyperlink is None and ws['B6'].hyperlink is None
+    assert ws['C5'].alignment.wrap_text is True
+    assert not ws['C4'].alignment.wrap_text and not ws['C6'].alignment.wrap_text
+
+
 def test_no_job_number_column_means_no_hyperlink_even_with_a_populated_map():
     # A map keyed by values that happen to coincide with some other column
     # must never be consulted when the report type has no job_number_column

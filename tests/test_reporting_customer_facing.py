@@ -205,6 +205,35 @@ def test_load_customer_aliases_corrupt_file_returns_empty(tmp_path, _isolated_al
     assert mod._load_customer_aliases() == {}
 
 
+def test_load_customer_aliases_undecodable_file_returns_empty(tmp_path, _isolated_alias_config_dir):
+    # CodeRabbit, PR #360: invalid UTF-8 raises UnicodeDecodeError, not
+    # JSONDecodeError -- it must still fall back to "no aliases".
+    (_isolated_alias_config_dir / 'customer_aliases.json').write_bytes(b'{"ACME": "Acme \xff Inc"}')
+    mod = ReportingModule()
+    assert mod._load_customer_aliases() == {}
+
+
+def test_load_customer_aliases_drops_entries_whose_value_is_not_a_string(tmp_path, _isolated_alias_config_dir):
+    # CodeRabbit, PR #360: {"ACME": 1} passes the dict check but would
+    # crash _customer_reports_dir() at alias_target.strip().
+    (_isolated_alias_config_dir / 'customer_aliases.json').write_text(
+        json.dumps({'ACME': 1, 'BETA': None, 'FABCO SYS': 'Fabco Systems LLC'}), encoding='utf-8',
+    )
+    mod = ReportingModule()
+    assert mod._load_customer_aliases() == {'FABCO SYS': 'Fabco Systems LLC'}
+
+
+def test_customer_reports_dir_ignores_a_non_string_alias_and_matches_the_folder(tmp_path, _isolated_alias_config_dir):
+    (_isolated_alias_config_dir / 'customer_aliases.json').write_text(json.dumps({'ACME': 1}), encoding='utf-8')
+    cf_root = tmp_path / 'customer_files'
+    (cf_root / 'Acme').mkdir(parents=True)
+
+    mod = ReportingModule()
+    mod.initialize(_make_app_context(tmp_path, cf_root))
+
+    assert mod._customer_reports_dir('ACME') == str(cf_root / 'Acme' / 'Reports')
+
+
 def test_customer_reports_dir_prefers_alias_over_other_matching(tmp_path, _isolated_alias_config_dir):
     """A saved alias wins outright, even for a renamed/merged customer where
     the DB value and the real folder share no textual relationship at all
@@ -329,6 +358,57 @@ def test_customer_reports_dir_refuses_ambiguous_abbreviation_across_both_roots(t
     mod.initialize(_make_app_context(tmp_path, cf_root, itar_root))
 
     assert mod._customer_reports_dir('ABC') is None
+
+
+def test_customer_reports_dir_refuses_to_pick_a_root_when_both_have_the_customer(tmp_path):
+    """CodeRabbit, PR #360: an "Acme" folder under both the standard and the
+    ITAR root is two real folders, and a report row has no ITAR flag to
+    choose between them. Listing order used to pick the standard root,
+    which could file an ITAR customer's report in the standard tree.
+    """
+    cf_root = tmp_path / 'customer_files'
+    itar_root = tmp_path / 'itar_customer_files'
+    (cf_root / 'Acme').mkdir(parents=True)
+    (itar_root / 'Acme').mkdir(parents=True)
+
+    mod = ReportingModule()
+    mod.initialize(_make_app_context(tmp_path, cf_root, itar_root))
+
+    assert mod._customer_reports_dir('Acme') is None
+    assert not (cf_root / 'Acme' / 'Reports').exists()
+    assert not (itar_root / 'Acme' / 'Reports').exists()
+
+
+def test_customer_reports_dir_refuses_an_alias_whose_target_exists_under_both_roots(
+        tmp_path, _isolated_alias_config_dir):
+    cf_root = tmp_path / 'customer_files'
+    itar_root = tmp_path / 'itar_customer_files'
+    (cf_root / 'Newline Industries Inc').mkdir(parents=True)
+    (itar_root / 'Newline Industries Inc').mkdir(parents=True)
+    (_isolated_alias_config_dir / 'customer_aliases.json').write_text(
+        json.dumps({'OLDCORP': 'Newline Industries Inc'}), encoding='utf-8',
+    )
+
+    mod = ReportingModule()
+    mod.initialize(_make_app_context(tmp_path, cf_root, itar_root))
+
+    assert mod._customer_reports_dir('OLDCORP') is None
+
+
+def test_customer_folder_candidates_returns_both_roots_for_one_customer_name(tmp_path):
+    # Same name under both roots: one customer for naming (drawing/job
+    # lookups key off the folder name), but not one folder to save into.
+    cf_root = tmp_path / 'customer_files'
+    itar_root = tmp_path / 'itar_customer_files'
+    (cf_root / 'Fabco Systems LLC').mkdir(parents=True)
+    (itar_root / 'Fabco Systems LLC').mkdir(parents=True)
+
+    mod = ReportingModule()
+    mod.initialize(_make_app_context(tmp_path, cf_root, itar_root))
+
+    candidates = mod._customer_folder_candidates('FABCO SYS')
+    assert sorted(d for _e, d in candidates) == sorted([str(cf_root), str(itar_root)])
+    assert {e for e, _d in candidates} == {'Fabco Systems LLC'}
 
 
 def test_customer_reports_dir_returns_none_when_customer_folder_missing(tmp_path):
@@ -701,3 +781,148 @@ def test_generate_report_does_not_commit_metadata_until_success(qapp, tmp_path, 
     assert mod._last_customer_facing is False
     assert mod._last_filters == {}
     assert mod.report_table.rowCount() == 1
+
+
+def _module_with_fake_filter_widgets(exclude_assemblies_checked):
+    mod = ReportingModule()
+    mod.report_type_combo = _FakeCombo('Job Report')
+    mod.customer_facing_check = _FakeCheckBox(checked=False)
+    mod.exclude_assemblies_check = _FakeCheckBox(checked=exclude_assemblies_checked)
+    mod.department_split_check = _FakeCheckBox(checked=False)
+    for name in ('customer_filter_btn', 'employee_filter_btn', 'report_start_date', 'report_end_date'):
+        setattr(mod, name, _FakeButton())
+    return mod
+
+
+def _toggle_customer_facing(mod, checked):
+    mod.customer_facing_check.setChecked(checked)
+    mod._on_customer_facing_toggled(checked)
+
+
+@pytest.mark.parametrize('user_choice', [False, True])
+def test_customer_facing_toggle_restores_the_users_exclude_assemblies_choice(user_choice):
+    """CodeRabbit, PR #360: turning Customer-Facing Export on forces "Exclude
+    assembly sub-jobs" on; turning it back off must restore whatever the
+    user had chosen, not leave it forced on for the next internal report.
+    """
+    mod = _module_with_fake_filter_widgets(exclude_assemblies_checked=user_choice)
+
+    _toggle_customer_facing(mod, True)
+    assert mod.exclude_assemblies_check.isChecked() is True
+
+    _toggle_customer_facing(mod, False)
+    assert mod.exclude_assemblies_check.isChecked() is user_choice
+
+
+def test_customer_facing_toggle_twice_on_still_restores_the_original_choice():
+    mod = _module_with_fake_filter_widgets(exclude_assemblies_checked=False)
+
+    _toggle_customer_facing(mod, True)
+    mod._on_customer_facing_toggled(True)  # a repeat "on" must not overwrite the saved choice with the forced value
+    _toggle_customer_facing(mod, False)
+
+    assert mod.exclude_assemblies_check.isChecked() is False
+
+
+def test_export_report_abandons_export_when_a_new_report_lands_during_the_save_dialog(qapp, tmp_path, monkeypatch):
+    """CodeRabbit, PR #360: a report started before Export was clicked can
+    finish while the (modal, event-loop-running) Save dialog is open. The
+    path was proposed from customer-facing report A (JD-Acme-..., Acme's
+    folder); the rows now in report_table belong to the new report. Writing
+    them to A's path could put an internal report in a customer's folder,
+    so the export must be abandoned instead.
+    """
+    cf_root = tmp_path / 'customer_files'
+    (cf_root / 'Acme').mkdir(parents=True)
+
+    report_def = REPORTS['Job Report']
+    mod = ReportingModule()
+    mod.initialize(_make_app_context(tmp_path, cf_root))
+    mod._last_report_type = 'Job Report'
+    mod._last_customer_facing = True
+    mod._last_filters = {'customers': ['Acme']}
+    _populate_report_table(mod, report_def)
+    mod.generate_report_btn = _FakeButton()
+    mod.report_status_label = _FakeLabel()
+
+    _mock_export_dialog(monkeypatch, 'xlsx', 'disk')
+
+    def fake_save(*_args, **_kwargs):
+        # The earlier internal (not customer-facing, all customers) report
+        # completes while the dialog is up.
+        mod._on_report_rows([{key: 'new' for key in report_def.columns}], 'Job Report', {}, False, False)
+        return (str(tmp_path / 'chosen.xlsx'), '')
+
+    monkeypatch.setattr(QFileDialog, 'getSaveFileName', staticmethod(fake_save))
+    written = []
+    monkeypatch.setattr(mod, '_export_xlsx', lambda path: written.append(path))
+    errors = []
+    monkeypatch.setattr(mod, 'show_error', lambda title, _msg: errors.append(title))
+
+    mod.export_report()
+
+    assert written == []
+    assert errors == ["Report Changed"]
+
+
+def test_export_report_writes_when_no_report_lands_during_the_dialogs(qapp, tmp_path, monkeypatch):
+    cf_root = tmp_path / 'customer_files'
+    (cf_root / 'Acme').mkdir(parents=True)
+
+    report_def = REPORTS['Job Report']
+    mod = ReportingModule()
+    mod.initialize(_make_app_context(tmp_path, cf_root))
+    mod._last_report_type = 'Job Report'
+    mod._last_customer_facing = True
+    mod._last_filters = {'customers': ['Acme']}
+    _populate_report_table(mod, report_def)
+
+    _mock_export_dialog(monkeypatch, 'xlsx', 'disk')
+    monkeypatch.setattr(
+        QFileDialog, 'getSaveFileName', staticmethod(lambda *_a, **_k: (str(tmp_path / 'chosen.xlsx'), '')))
+    written = []
+    monkeypatch.setattr(mod, '_export_xlsx', lambda path: written.append(path))
+    monkeypatch.setattr(mod, 'show_info', lambda *_a: None)
+
+    mod.export_report()
+
+    assert written == [str(tmp_path / 'chosen.xlsx')]
+
+
+def test_pdf_export_keeps_line_breaks_inside_a_cell(qapp, tmp_path, monkeypatch):
+    """CodeRabbit, PR #360: Qt's rich text turns a raw LF inside a <td> into a
+    space, so separate Shipping Instructions lines ran together in the PDF.
+    The cell must carry <br/> markup, added after HTML escaping.
+    """
+    import PyQt6.QtGui
+
+    captured = {}
+
+    class _RecordingDocument:
+        def setHtml(self, markup):
+            captured['html'] = markup
+
+        def print(self, _printer):
+            pass
+
+    monkeypatch.setattr(PyQt6.QtGui, 'QTextDocument', _RecordingDocument)
+
+    report_def = REPORTS['Job Report']
+    mod = ReportingModule()
+    mod._last_report_type = 'Job Report'
+    mod._last_customer_facing = False
+    mod._last_filters = {}
+    table = QTableWidget()
+    table.setColumnCount(len(report_def.headers))
+    for col, label in enumerate(report_def.headers):
+        table.setHorizontalHeaderItem(col, QTableWidgetItem(label))
+    table.insertRow(0)
+    for col, key in enumerate(report_def.columns):
+        value = {'shipping_instructions': 'Ship via A & B\r\nCall first', 'notes': 'one line'}.get(key, 'x')
+        table.setItem(0, col, QTableWidgetItem(value))
+    mod.report_table = table
+
+    mod._export_pdf(str(tmp_path / 'out.pdf'))
+
+    assert 'Ship via A &amp; B<br/>Call first' in captured['html']
+    assert '>one line<' in captured['html']

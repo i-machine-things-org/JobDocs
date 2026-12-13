@@ -6,6 +6,7 @@ reads during background writes. Incremental updates only re-index directories
 whose mtime has changed since the last run.
 """
 
+import json
 import logging
 import os
 import re
@@ -14,7 +15,7 @@ import time
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 from shared.utils import is_reparse_point
 
@@ -161,6 +162,16 @@ PRAGMA user_version = 5;
 COMMIT;
 """
 
+# _parse_job_folder() now keeps a sub-job suffix ('27173H_Bracket' -> '27173H',
+# was '27173'). Job rows indexed before that still hold the truncated number,
+# so force a cf re-index to re-parse them. bp rows don't use the parser.
+_MIGRATION_V6 = """
+BEGIN;
+DELETE FROM indexed_dirs WHERE kind = 'cf';
+PRAGMA user_version = 6;
+COMMIT;
+"""
+
 _MAX_RESULTS = 500
 
 
@@ -198,17 +209,26 @@ def _like_prefix(path: str) -> str:
     return path.replace('!', '!!').replace('%', '!%').replace('_', '!_') + os.sep + '%'
 
 
+# A job folder's leading job number: the digit run, plus a one- or two-letter
+# sub-job suffix (JobBOSS's "27173H") only when a separator or the end of the
+# name follows it -- so "27173H_Bracket" keeps its suffix, while a free-form
+# "12345Bracket" (no separator) still parses as 12345 + "Bracket".
+_JOB_FOLDER_NUMBER_RE = re.compile(r'^\d+(?:[A-Za-z]{1,2}(?=$|[_\- ]))?')
+
+
 def _parse_job_folder(dir_name: str) -> Tuple[str, str, List[str]]:
     """Extract (job_number, description, drawings) from a folder name.
 
     Handles underscore-separated names (12345_Desc_DWG-A) and free-form names
     that start with a job number but use spaces, dashes, or no separator
-    (e.g. '12345 Bracket Assembly', '12345-Shaft').
+    (e.g. '12345 Bracket Assembly', '12345-Shaft'). A sub-job's letter
+    suffix stays part of the job number ('27173H_Bracket' -> '27173H'), so
+    it can match JobBOSS's own Job value (CodeRabbit, PR #360).
     """
-    m = re.match(r'^(\d+)', dir_name)
+    m = _JOB_FOLDER_NUMBER_RE.match(dir_name)
     if not m:
         return '', dir_name, []
-    job_number = m.group(1)
+    job_number = m.group(0)
     remainder = dir_name[m.end():].lstrip('_- ')
 
     if not remainder:
@@ -259,7 +279,7 @@ class SearchIndex:
 
     def _migrate(self, conn: sqlite3.Connection) -> None:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
-        if version >= 5:
+        if version >= 6:
             return
         if version < 1:
             row = conn.execute(
@@ -300,6 +320,9 @@ class SearchIndex:
             # fully-corrected discovery logic too.
             logger.info("search_index: migrating schema to v5 (normalized paths, force re-index)")
             conn.executescript(_MIGRATION_V5)
+        if version < 6:
+            logger.info("search_index: migrating schema to v6 (sub-job suffixes, force cf re-index)")
+            conn.executescript(_MIGRATION_V6)
 
     def _dir_mtime(self, path: str) -> float:
         try:
@@ -948,29 +971,40 @@ class SearchIndex:
         display_customer = f"[ITAR] {row['customer']}" if prefix == 'ITAR' else row['customer']
         return {'customer': display_customer, 'path': row['path']}
 
-    def find_jobs_by_numbers(self, job_numbers: List[str]) -> Dict[str, Dict]:
-        """Batched form of find_job_by_number() for resolving many job numbers
-        at once (e.g. one Reports-tab export) without opening a separate
-        connection per row. Returns a dict keyed by job_number (as given --
-        case preserved) to {'customer', 'path'} for every number a match was
-        found for; a number with no match is simply absent, same "confirmed
-        no match" semantics as find_job_by_number()'s None return.
+    def find_jobs_by_numbers(self, terms: List[Tuple[str, str]]) -> Dict[Tuple[str, str], Dict]:
+        """Resolve many (customer, job_number) pairs to job folders at once
+        (e.g. one Reports-tab export) without opening a separate connection
+        per row. Returns a dict keyed by the exact pair given (case
+        preserved) to {'customer', 'path'} for every pair a folder was found
+        for; a pair with no match is simply absent, same "confirmed no
+        match" semantics as find_job_by_number()'s None return.
+
+        Each pair is scoped to its own customer folder name (CodeRabbit, PR
+        #360), the same way find_blueprint_pdfs() scopes drawings: an
+        unscoped "newest folder with this number" could pick a different
+        customer's folder that happens to start with the same digits. Pass
+        '' for customer to look up unscoped; that refuses a number whose
+        matches span more than one customer instead of letting mtime pick
+        one (same rule as _pick_unambiguous_blueprint_row()).
         """
-        unique = sorted({jn for jn in job_numbers if jn})
+        unique = sorted({(c or '', jn) for c, jn in terms if jn})
         if not unique:
             return {}
-        results: Dict[str, Dict] = {}
+        results: Dict[Tuple[str, str], Dict] = {}
         with closing(self._connect(timeout=5.0)) as conn:
-            for job_number in unique:
-                row = conn.execute(
-                    "SELECT * FROM jobs WHERE job_number = ? COLLATE NOCASE"
-                    " ORDER BY mtime DESC LIMIT 1",
-                    (job_number,),
-                ).fetchone()
-                if row is not None:
-                    prefix = row['prefix']
-                    display_customer = f"[ITAR] {row['customer']}" if prefix == 'ITAR' else row['customer']
-                    results[job_number] = {'customer': display_customer, 'path': row['path']}
+            for customer, job_number in unique:
+                query = "SELECT * FROM jobs WHERE job_number = ? COLLATE NOCASE"
+                params: list = [job_number]
+                if customer:
+                    query += " AND customer = ? COLLATE NOCASE"
+                    params.append(customer)
+                query += " ORDER BY mtime DESC"
+                rows = conn.execute(query, params).fetchall()
+                if not rows or len({row['customer'].casefold() for row in rows}) > 1:
+                    continue
+                row = rows[0]
+                display_customer = f"[ITAR] {row['customer']}" if row['prefix'] == 'ITAR' else row['customer']
+                results[(customer, job_number)] = {'customer': display_customer, 'path': row['path']}
         return results
 
     @staticmethod
@@ -1090,8 +1124,18 @@ class SearchIndex:
         search_job: bool = True,
         search_desc: bool = True,
         search_drawing: bool = True,
+        job_numbers: Optional[Iterable[str]] = None,
     ) -> List[Dict]:
-        """Search jobs table; returns up to _MAX_RESULTS results ordered by mtime."""
+        """Search jobs table; returns up to _MAX_RESULTS results ordered by mtime.
+
+        job_numbers, when given (the Search tab's Active Jobs Only set,
+        uppercased), restricts matches to those job numbers inside the
+        query itself, before LIMIT -- so the newest _MAX_RESULTS *eligible*
+        jobs come back. Filtering afterwards could leave nothing when the
+        limit was filled by newer jobs that aren't eligible (CodeRabbit,
+        PR #360). json_each() keeps the whole set as one bound parameter,
+        however many job numbers it holds.
+        """
         escaped = _escape_like(term)
         like = f'%{escaped}%'
         conditions, params = [], []
@@ -1109,9 +1153,13 @@ class SearchIndex:
             params.append(like)
         if not conditions:
             return []
+        job_number_filter = ''
+        if job_numbers is not None:
+            job_number_filter = "AND UPPER(TRIM(job_number)) IN (SELECT value FROM json_each(?)) "
+            params.append(json.dumps(sorted(job_numbers)))
 
         sql = (
-            f"SELECT * FROM jobs WHERE ({' OR '.join(conditions)}) "  # nosec B608  # noqa: S608
+            f"SELECT * FROM jobs WHERE ({' OR '.join(conditions)}) {job_number_filter}"  # nosec B608  # noqa: S608
             f"ORDER BY mtime DESC LIMIT {_MAX_RESULTS}"
         )
         with closing(self._connect(timeout=5.0)) as conn:
