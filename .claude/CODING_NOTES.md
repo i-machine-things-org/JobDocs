@@ -220,6 +220,7 @@
 - **Look values up before escaping them for output.** (CodeRabbit, PR #360) Links were resolved from `_neutralize_formula_cell()` output, so Drawing "-076A" was searched as "'-076A". Resolve from raw rows; re-key anything the writer looks up by the escaped text.
 - **An exported formula explanation must cover every scoring branch a reader can hit.** (CodeRabbit, PR #360) The EE footer said in-progress ops get raw own hours or an equal split, but % complete and qty run scale the credit. Check the footer against each CASE branch.
 - **A first-match-wins SQL CASE needs a test on branch order, not just on which fragments are present.** (CodeRabbit, PR #360) Substring asserts pass when a new WHEN shadows a later branch. Assert what may precede it, by whole AND terms: a prefix check took `Make_Quantity = 10` for `= 1`.
+- **A test that parses SQL must match keywords in any case.** (CodeRabbit, PR #363) The branch-order check split on `WHEN`/`AND` and looked for `OR` case-sensitively, so a lowercase `or` widened a guard and a lowercase `when` hid a branch. Use `re.split(r'\bWHEN\b', sql, flags=re.I)`.
 
 ## Real-Data Leak Prevention Tooling (JobDocs)
 

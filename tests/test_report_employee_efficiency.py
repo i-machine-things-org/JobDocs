@@ -373,11 +373,12 @@ def _is_exception_guard(condition):
     exception as a whole AND-ed term, plus only more AND-ed terms. Whole
     terms, not a prefix (CodeRabbit, PR #360): "op.Make_Quantity = 10"
     starts with "op.Make_Quantity = 1" but is a different condition. Any OR
-    could widen the guard, so none is accepted.
+    could widen the guard, so none is accepted. SQL keywords are
+    case-insensitive, so "or" and "and" count too (CodeRabbit, PR #363).
     """
-    if re.search(r'\bOR\b', condition):
+    if re.search(r'\bOR\b', condition, re.IGNORECASE):
         return False
-    terms = {' '.join(term.split()) for term in re.split(r'\bAND\b', condition)}
+    terms = {' '.join(term.split()) for term in re.split(r'\bAND\b', condition, flags=re.IGNORECASE)}
     return any(guard <= terms for guard in _EQUAL_SPLIT_EXCEPTION_GUARDS)
 
 
@@ -386,11 +387,13 @@ def _equal_split_is_only_preceded_by_exception_guards(case_sql):
     the documented exceptions -- Make_Quantity = 1, FixedHrs, or the
     completed-with-nothing-run guard -- or a narrower AND of one. Any other
     condition up there could take the row first and make the equal split
-    unreachable.
+    unreachable. WHEN and THEN are matched in any case, or a lowercase
+    "when" could hide a branch inside the clause before it.
     """
-    clauses = case_sql.split("WHEN")[1:]
+    clauses = re.split(r'\bWHEN\b', case_sql, flags=re.IGNORECASE)[1:]
     equal_split = next(i for i, c in enumerate(clauses) if "THEN op.Run_Est_Hrs / ot.Run_EmpCount" in c)
-    conditions = [clause.split("THEN")[0].strip() for clause in clauses[:equal_split]]
+    conditions = [re.split(r'\bTHEN\b', clause, maxsplit=1, flags=re.IGNORECASE)[0].strip()
+                  for clause in clauses[:equal_split]]
     return all(_is_exception_guard(condition) for condition in conditions)
 
 
@@ -414,6 +417,8 @@ def test_run_adj_hrs_equal_split_branch_is_not_shadowed():
     "op.Make_Quantity = 10",                      # starts with "op.Make_Quantity = 1"
     "op.Run_Method = 'FixedHrs' OR op.Status = 'C'",  # an OR widens the guard
     "op.Status = 'C' AND ot.Total_Run_Qty = 0.5",  # starts with the third guard
+    "op.Make_Quantity = 1 AND op.Status = 'C' or op.Status = 'C'",  # lowercase OR widens it
+    "op.Make_Quantity = 1 THEN op.Run_Act_Hrs when op.Status = 'C'",  # lowercase WHEN hides a branch
 ])
 def test_run_adj_hrs_shadowing_check_rejects_look_alike_guards(look_alike):
     # CodeRabbit, PR #360: a prefix match accepted "op.Make_Quantity = 10"
@@ -427,6 +432,20 @@ def test_run_adj_hrs_shadowing_check_rejects_look_alike_guards(look_alike):
     )
     assert shadowing != _RUN_ADJ_HRS_CASE
     assert not _equal_split_is_only_preceded_by_exception_guards(shadowing)
+
+
+def test_run_adj_hrs_shadowing_check_accepts_a_lowercase_and_guard():
+    # A narrower AND of a documented exception is allowed above the equal
+    # split in any keyword case (CodeRabbit, PR #363).
+    narrower = _RUN_ADJ_HRS_CASE.replace(
+        "WHEN op.Status = 'C' AND ot.Total_Run_Qty = 0\n",
+        "WHEN op.Status = 'C' and ot.Total_Run_Qty = 0 and op.Run_Act_Hrs > 0\n"
+        "             THEN 0\n"
+        "        WHEN op.Status = 'C' AND ot.Total_Run_Qty = 0\n",
+        1,
+    )
+    assert narrower != _RUN_ADJ_HRS_CASE
+    assert _equal_split_is_only_preceded_by_exception_guards(narrower)
 
 
 def test_run_empcount_counts_run_contributors_not_every_contributor():
