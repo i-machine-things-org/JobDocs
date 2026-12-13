@@ -892,37 +892,178 @@ def test_export_report_writes_when_no_report_lands_during_the_dialogs(qapp, tmp_
 def test_pdf_export_keeps_line_breaks_inside_a_cell(qapp, tmp_path, monkeypatch):
     """CodeRabbit, PR #360: Qt's rich text turns a raw LF inside a <td> into a
     space, so separate Shipping Instructions lines ran together in the PDF.
-    The cell must carry <br/> markup, added after HTML escaping.
+    The cell must carry <br/> markup, added after HTML escaping. The real
+    PDF is rendered and read back, so this fails if the export stops
+    printing too (CodeRabbit, PR #360).
     """
+    import fitz
     import PyQt6.QtGui
 
     captured = {}
+    real_document = PyQt6.QtGui.QTextDocument
 
-    class _RecordingDocument:
+    class _RecordingDocument(real_document):
         def setHtml(self, markup):
             captured['html'] = markup
-
-        def print(self, _printer):
-            pass
+            super().setHtml(markup)
 
     monkeypatch.setattr(PyQt6.QtGui, 'QTextDocument', _RecordingDocument)
 
-    report_def = REPORTS['Job Report']
     mod = ReportingModule()
     mod._last_report_type = 'Job Report'
     mod._last_customer_facing = False
     mod._last_filters = {}
+    # Three columns, not Job Report's full set: in a cell that narrow Qt
+    # wraps the text anyway, and the PDF couldn't show whether the break
+    # came from the data. Here the joined text fits on one line easily.
+    monkeypatch.setattr(mod, '_effective_report_def', lambda: None)
     table = QTableWidget()
-    table.setColumnCount(len(report_def.headers))
-    for col, label in enumerate(report_def.headers):
+    table.setColumnCount(3)
+    for col, label in enumerate(('Job', 'Shipping Instructions', 'Notes')):
         table.setHorizontalHeaderItem(col, QTableWidgetItem(label))
     table.insertRow(0)
-    for col, key in enumerate(report_def.columns):
-        value = {'shipping_instructions': 'Ship via A & B\r\nCall first', 'notes': 'one line'}.get(key, 'x')
+    for col, value in enumerate(('30309', 'Ship via A & B\r\nCall first', 'one line')):
         table.setItem(0, col, QTableWidgetItem(value))
     mod.report_table = table
 
-    mod._export_pdf(str(tmp_path / 'out.pdf'))
+    out = tmp_path / 'out.pdf'
+    mod._export_pdf(str(out))
 
+    # Markup first, to tell an escaping failure from a layout one.
     assert 'Ship via A &amp; B<br/>Call first' in captured['html']
-    assert '>one line<' in captured['html']
+    # Word positions, not text lines: get_text() joins a row's cells onto
+    # one line. "Call" must start a new line at the cell's left edge,
+    # under "Ship", instead of following "B".
+    with fitz.open(str(out)) as pdf:
+        words = {word[4]: word for word in pdf[0].get_text('words')}
+    ship, call = words['Ship'], words['Call']
+    assert call[1] > ship[3] - 1  # top of "Call" is below the "Ship" line
+    assert abs(call[0] - ship[0]) < 1
+
+
+def test_pdf_export_fails_when_the_pdf_cannot_be_written(qapp, tmp_path, monkeypatch):
+    """CodeRabbit, PR #360: QTextDocument.print() returns nothing when Qt
+    can't open the PDF for writing, so the export said "Export Successful"
+    for a file that was never written.
+    """
+    cf_root = tmp_path / 'customer_files'
+    cf_root.mkdir()
+    report_def = REPORTS['Job Report']
+    mod = ReportingModule()
+    mod.initialize(_make_app_context(tmp_path, cf_root))
+    mod._last_report_type = 'Job Report'
+    mod._last_customer_facing = False
+    mod._last_filters = {}
+    _populate_report_table(mod, report_def)
+
+    _mock_export_dialog(monkeypatch, 'pdf', 'disk')
+    unwritable = tmp_path / 'no such folder' / 'out.pdf'
+    monkeypatch.setattr(QFileDialog, 'getSaveFileName', staticmethod(lambda *_a, **_k: (str(unwritable), '')))
+    errors, infos = [], []
+    monkeypatch.setattr(mod, 'show_error', lambda title, _msg: errors.append(title))
+    monkeypatch.setattr(mod, 'show_info', lambda title, _msg: infos.append(title))
+
+    mod.export_report()
+
+    assert errors == ["Export Failed"]
+    assert infos == []
+    assert not unwritable.exists()
+
+
+def test_customer_facing_filename_replaces_control_characters():
+    # CodeRabbit, PR #360: a tab survives sanitize_filename(), and Windows
+    # refuses it in a file name -- the "Open with default program" export
+    # writes this name with no Save dialog to fix it in.
+    name = _customer_facing_export_filename('Acme\tInc\r', 'Job Report', 'csv')
+    assert name.startswith('JD-Acme_Inc_-JobReport')
+    assert not any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
+
+
+def test_alias_lookup_survives_a_config_dir_that_cannot_be_created(tmp_path, monkeypatch):
+    # CodeRabbit, PR #360: get_config_dir() creates the folder and raised
+    # before the alias file's error handler, stopping the export.
+    def broken_config_dir():
+        raise FileExistsError("a file is in the way")
+
+    monkeypatch.setattr(reporting_module, 'get_config_dir', broken_config_dir)
+    cf_root = tmp_path / 'customer_files'
+    (cf_root / 'Acme').mkdir(parents=True)
+    mod = ReportingModule()
+    mod.initialize(_make_app_context(tmp_path, cf_root))
+
+    assert mod._load_customer_aliases() == {}
+    assert mod._customer_reports_dir('Acme') == str(cf_root / 'Acme' / 'Reports')
+
+
+def _single_customer_export(tmp_path, monkeypatch, save_result, *, reports_exists=False, write=None):
+    """Run export_report() for one customer (Acme) with the Save dialog
+    returning save_result. Returns (module, reports folder, errors)."""
+    cf_root = tmp_path / 'customer_files'
+    reports = cf_root / 'Acme' / 'Reports'
+    (cf_root / 'Acme').mkdir(parents=True)
+    if reports_exists:
+        reports.mkdir()
+    report_def = REPORTS['Job Report']
+    mod = ReportingModule()
+    mod.initialize(_make_app_context(tmp_path, cf_root))
+    mod._last_report_type = 'Job Report'
+    mod._last_customer_facing = False
+    mod._last_filters = {'customers': ['Acme']}
+    _populate_report_table(mod, report_def)
+    mod.generate_report_btn = _FakeButton()
+    mod.report_status_label = _FakeLabel()
+    _mock_export_dialog(monkeypatch, 'xlsx', 'disk')
+    monkeypatch.setattr(QFileDialog, 'getSaveFileName', staticmethod(lambda *_a, **_k: save_result(mod, reports)))
+    monkeypatch.setattr(mod, '_export_xlsx', write or (lambda path: open(path, 'wb').close()))
+    errors = []
+    monkeypatch.setattr(mod, 'show_error', lambda title, _msg: errors.append(title))
+    monkeypatch.setattr(mod, 'show_info', lambda *_a: None)
+    mod.export_report()
+    return mod, reports, errors
+
+
+def test_cancelled_export_removes_the_reports_folder_it_created(qapp, tmp_path, monkeypatch):
+    # CodeRabbit, PR #360: the folder is created so the Save dialog can open
+    # in it; Cancel must not leave it behind on the shared drive.
+    _mod, reports, _errors = _single_customer_export(tmp_path, monkeypatch, lambda _m, _r: ('', ''))
+    assert not reports.exists()
+
+
+def test_cancelled_export_keeps_a_reports_folder_that_already_existed(qapp, tmp_path, monkeypatch):
+    _mod, reports, _errors = _single_customer_export(
+        tmp_path, monkeypatch, lambda _m, _r: ('', ''), reports_exists=True)
+    assert reports.is_dir()
+
+
+def test_export_saved_into_the_new_reports_folder_keeps_it(qapp, tmp_path, monkeypatch):
+    _mod, reports, _errors = _single_customer_export(
+        tmp_path, monkeypatch, lambda _m, r: (str(r / 'chosen.xlsx'), ''))
+    assert (reports / 'chosen.xlsx').is_file()
+
+
+def test_export_saved_elsewhere_removes_the_unused_reports_folder(qapp, tmp_path, monkeypatch):
+    _mod, reports, _errors = _single_customer_export(
+        tmp_path, monkeypatch, lambda _m, _r: (str(tmp_path / 'elsewhere.xlsx'), ''))
+    assert (tmp_path / 'elsewhere.xlsx').is_file()
+    assert not reports.exists()
+
+
+def test_abandoned_export_removes_the_reports_folder_it_created(qapp, tmp_path, monkeypatch):
+    def report_lands_during_dialog(mod, reports):
+        report_def = REPORTS['Job Report']
+        mod._on_report_rows([{key: 'new' for key in report_def.columns}], 'Job Report', {}, False, False)
+        return (str(reports / 'chosen.xlsx'), '')
+
+    _mod, reports, errors = _single_customer_export(tmp_path, monkeypatch, report_lands_during_dialog)
+    assert errors == ["Report Changed"]
+    assert not reports.exists()
+
+
+def test_failed_export_removes_the_reports_folder_it_created(qapp, tmp_path, monkeypatch):
+    def failing_write(_path):
+        raise OSError("disk full")
+
+    _mod, reports, errors = _single_customer_export(
+        tmp_path, monkeypatch, lambda _m, r: (str(r / 'chosen.xlsx'), ''), write=failing_write)
+    assert errors == ["Export Failed"]
+    assert not reports.exists()

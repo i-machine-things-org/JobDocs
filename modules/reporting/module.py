@@ -203,6 +203,11 @@ def _default_export_filename(report_type: Optional[str], fmt: str) -> str:
     return f"JD_{_report_name_words(report_type)}.{fmt}"
 
 
+# sanitize_filename() leaves control characters (tab, CR, ...) alone, and
+# Windows refuses them in a file name.
+_CONTROL_CHARS_RE = re.compile(r'[\x00-\x1f\x7f]')
+
+
 def _customer_facing_export_filename(customer: str, report_type: Optional[str], fmt: str) -> str:
     """"JD-<Customer>-<ReportName><YYYYMMDD>.<fmt>" -- the naming convention
     for a customer-facing export (see ReportDefinition.
@@ -212,9 +217,12 @@ def _customer_facing_export_filename(customer: str, report_type: Optional[str], 
 
     customer is free text straight out of the JobBOSS DB, not guaranteed to
     be filename-safe (unlike report_type, which only ever comes from this
-    app's own REPORT_TYPES) -- run through sanitize_filename() first.
+    app's own REPORT_TYPES) -- run through sanitize_filename() first. Control
+    characters are replaced too: a JobBOSS customer typed with a tab would
+    otherwise fail the "Open with default program" export, which writes this
+    name with no Save dialog to fix it in (CodeRabbit, PR #360).
     """
-    safe_customer = sanitize_filename(customer).strip() or 'Customer'
+    safe_customer = _CONTROL_CHARS_RE.sub('_', sanitize_filename(customer)).strip() or 'Customer'
     datestamp = datetime.now().strftime('%Y%m%d')
     return f"JD-{safe_customer}-{_report_name_words(report_type)}{datestamp}.{fmt}"
 
@@ -1523,6 +1531,19 @@ class ReportingModule(BaseModule):
         else:
             default_name = _default_export_filename(self._last_report_type, fmt)
 
+        # A Reports folder created just so the Save dialog could open in it.
+        # Removed again, if still empty, whenever this export ends without
+        # writing into it: Cancel, a report change, a failed write, or a
+        # file saved somewhere else (CodeRabbit, PR #360).
+        new_reports_dir = None
+
+        def discard_unused_reports_dir():
+            if new_reports_dir:
+                try:
+                    os.rmdir(new_reports_dir)  # only succeeds while it's empty
+                except OSError:
+                    pass
+
         if destination == 'disk':
             # Defaults into that customer's own Reports folder instead of
             # Qt's remembered last-used directory (or the process's CWD, if
@@ -1531,12 +1552,16 @@ class ReportingModule(BaseModule):
             # navigate there by hand every time. Falls back to a bare
             # filename (Qt's own default behavior) if no matching customer
             # folder is found on disk.
-            reports_dir = self._customer_reports_dir(single_customer) if single_customer else None
+            reports_dir, created = (
+                self._ensure_customer_reports_dir(single_customer) if single_customer else (None, False)
+            )
+            new_reports_dir = reports_dir if created else None
             default_path = os.path.join(reports_dir, default_name) if reports_dir else default_name
             file_path, _selected_filter = QFileDialog.getSaveFileName(
                 self._widget, "Export Report", default_path, self._EXPORT_FILTERS[fmt]
             )
             if not file_path:
+                discard_unused_reports_dir()
                 return
             if not file_path.lower().endswith(f'.{fmt}'):
                 file_path += f'.{fmt}'
@@ -1556,6 +1581,7 @@ class ReportingModule(BaseModule):
             file_path = str(Path(tempfile.gettempdir()) / temp_name)
 
         if self._report_revision != revision_at_start:
+            discard_unused_reports_dir()
             self.show_error(
                 "Report Changed",
                 "A new report finished loading while the export dialog was open, so nothing was "
@@ -1566,8 +1592,10 @@ class ReportingModule(BaseModule):
         try:
             getattr(self, self._EXPORT_METHODS_BY_FORMAT[fmt])(file_path)
         except Exception as e:
+            discard_unused_reports_dir()
             self.show_error("Export Failed", f"Failed to export report:\n{str(e)}")
             return
+        discard_unused_reports_dir()
 
         if destination == 'app':
             if not QDesktopServices.openUrl(QUrl.fromLocalFile(file_path)):
@@ -1704,6 +1732,14 @@ class ReportingModule(BaseModule):
         printer.setOutputFileName(file_path)
         printer.setPageOrientation(QPageLayout.Orientation.Landscape)
         document.print(printer)
+        # print() returns nothing. A PDF Qt couldn't open for writing (a
+        # read-only share, a file open in another program) only shows up as
+        # the printer's Error state, so without this the export said
+        # "Export Successful" for a file that was never written (CodeRabbit,
+        # PR #360). The state belongs to this print, so an older file at
+        # the same path can't hide the failure.
+        if printer.printerState() == QPrinter.PrinterState.Error:
+            raise OSError(f"Couldn't write the PDF to {file_path}")
 
     def _export_xlsx(self, file_path: str):
         from openpyxl import Workbook
@@ -1841,6 +1877,7 @@ class ReportingModule(BaseModule):
         search_index = self.app_context.get_search_index()
         if search_index is None or not search_index.is_populated():
             return {}
+        cf_roots, _bp_roots = self._configured_roots()
 
         index_customers = (
             self._index_customer_names(customers) if customers is not None else [''] * len(job_numbers)
@@ -1867,7 +1904,6 @@ class ReportingModule(BaseModule):
         except sqlite3.Error as exc:
             self.log_message(f"Reporting: job folder link lookup failed ({type(exc).__name__})")
             return {}
-        cf_roots, _bp_roots = self._configured_roots()
 
         uris_by_value: Dict[str, set] = {}
         for i, keys in keys_by_row.items():
@@ -2098,10 +2134,13 @@ class ReportingModule(BaseModule):
         staying current with Report Fixer's own writes (a separate process'
         plugin instance, potentially) matters more than saving one file read.
         """
-        alias_file = get_config_dir() / 'customer_aliases.json'
-        if not alias_file.exists():
-            return {}
         try:
+            # get_config_dir() creates the folder, so it can fail too (e.g.
+            # a file where the folder should be) -- inside the handler, so
+            # that falls back to no aliases as well (CodeRabbit, PR #360).
+            alias_file = get_config_dir() / 'customer_aliases.json'
+            if not alias_file.exists():
+                return {}
             with open(alias_file, 'r', encoding='utf-8') as f:
                 aliases = json.load(f)
         except (OSError, ValueError) as exc:
@@ -2210,7 +2249,11 @@ class ReportingModule(BaseModule):
         return names
 
     def _customer_reports_dir(self, customer: str) -> Optional[str]:
-        """The customer's own "Reports" subfolder under customer_files_dir
+        """The path half of _ensure_customer_reports_dir()."""
+        return self._ensure_customer_reports_dir(customer)[0]
+
+    def _ensure_customer_reports_dir(self, customer: str) -> Tuple[Optional[str], bool]:
+        """(path, created) for the customer's own "Reports" subfolder under customer_files_dir
         (or itar_customer_files_dir), for defaulting a customer-facing
         export's save location.
 
@@ -2219,7 +2262,9 @@ class ReportingModule(BaseModule):
         just to hang a Reports subfolder off it. The Reports subfolder
         itself IS created on demand when missing -- the point of this
         default is that the user never has to create it by hand first.
-        Returns None (callers then fall back to Qt's own remembered
+        created is True only when this call made it, so export_report() can
+        remove it again if the export doesn't end up writing into it.
+        Returns (None, False) (callers then fall back to Qt's own remembered
         last-used directory) if no matching customer folder is found in
         either base dir, or if creating the Reports subfolder fails.
 
@@ -2254,18 +2299,24 @@ class ReportingModule(BaseModule):
             # ITAR root (CodeRabbit, PR #360). A report row carries no ITAR
             # flag to choose between them, and listing order must not
             # choose either, so leave the Save dialog at its normal location.
-            return None
+            return None, False
         match, match_cf_dir = candidates[0]
 
         reports_dir = os.path.join(match_cf_dir, match, 'Reports')
+        if os.path.isdir(reports_dir):
+            return reports_dir, False
         try:
-            os.makedirs(reports_dir, exist_ok=True)
+            os.makedirs(reports_dir)
+        except FileExistsError:
+            # Made by someone else in the meantime -- or a file in the way,
+            # which the Save dialog can't open either.
+            return (reports_dir, False) if os.path.isdir(reports_dir) else (None, False)
         except OSError as exc:
             self.log_message(
                 f"Reporting: couldn't create Reports folder for {customer} ({type(exc).__name__})"
             )
-            return None
-        return reports_dir
+            return None, False
+        return reports_dir, True
 
     def cleanup(self):
         """Cleanup resources.
