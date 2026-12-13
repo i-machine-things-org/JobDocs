@@ -649,15 +649,55 @@ class TestPerformSearchActiveJobsGating:
         module._execute_search.assert_not_called()
         assert module._active_jobs_worker is None
 
-    def test_checkbox_checked_with_fetch_already_running_is_a_noop(self):
+    def test_checkbox_checked_with_fetch_already_running_queues_the_search(self):
+        # CodeRabbit, PR #360: this used to return silently, dropping the
+        # search. The running fetch can't be cancelled, so the search waits
+        # for its delivery instead.
         module = _make_module_for_perform_search()
         module.search_active_only_check.isChecked.return_value = True
         module._active_jobs_worker = MagicMock()
         module._active_jobs_worker.isRunning.return_value = True
+        module._active_jobs_epoch = 3
 
         module.perform_search()
 
         module.show_error.assert_not_called()
+        module._execute_search.assert_not_called()
+        assert module._pending_active_search == 'acme'
+        assert module._active_jobs_epoch == 4
+        module.search_btn.setEnabled.assert_called_with(False)
+        module.search_status_label.setText.assert_called_with("Checking active jobs…")
+
+    def test_search_submitted_after_clear_runs_when_the_old_fetch_delivers(self):
+        # CodeRabbit, PR #360: Clear invalidates the running fetch and
+        # re-enables Search; a search submitted before that fetch stops must
+        # still run, with its own term and the delivered job numbers.
+        module = _make_module_for_perform_search()
+        module.search_active_only_check.isChecked.return_value = True
+        module._active_jobs_worker = MagicMock()
+        module._active_jobs_worker.isRunning.return_value = True
+        module._active_jobs_epoch = 3
+        old_fetch_epoch = 3
+        module._active_jobs_epoch += 1  # what clear_search() does
+        module.search_edit.text.return_value = 'beta'
+
+        module.perform_search()
+        module._on_active_jobs_fetched({'1001'}, old_fetch_epoch, 'acme')
+
+        assert module._active_job_filter == {'1001'}
+        module._execute_search.assert_called_once_with('beta')
+        assert module._pending_active_search is None
+
+    def test_queued_search_reports_the_old_fetchs_error(self):
+        module = _make_module_for_perform_search()
+        module._active_jobs_epoch = 4
+        module._pending_active_search = 'beta'
+
+        module._on_active_jobs_error("Active jobs query failed (OSError)", 3)
+
+        module.show_error.assert_called_once_with("Active Jobs Only", "Active jobs query failed (OSError)")
+        module.search_btn.setEnabled.assert_called_with(True)
+        assert module._pending_active_search is None
         module._execute_search.assert_not_called()
 
     def test_checkbox_checked_and_configured_starts_fetch_instead_of_searching(self):
@@ -797,6 +837,20 @@ class TestClearSearchAndCleanupHandleActiveJobsWorker:
         assert module._active_job_filter is None
         module._execute_search.assert_not_called()
 
+    def test_clear_search_drops_a_queued_search(self):
+        module = _make_module_for_clear_search()
+        module._active_jobs_worker = MagicMock()
+        module._active_jobs_worker.isRunning.return_value = True
+        module._active_jobs_epoch = 4
+        module._pending_active_search = 'beta'
+        module._execute_search = MagicMock()
+
+        module.clear_search()
+        module._on_active_jobs_fetched({'1001'}, 3, 'acme')
+
+        assert module._pending_active_search is None
+        module._execute_search.assert_not_called()
+
     def test_clear_search_with_no_worker_at_all_does_not_raise(self):
         module = _make_module_for_clear_search()
         module._active_jobs_worker = None
@@ -825,6 +879,28 @@ class TestClearSearchAndCleanupHandleActiveJobsWorker:
 
         assert module._active_jobs_epoch == 4
         module._active_jobs_worker.wait.assert_called_once_with(2000)
+
+    def test_cleanup_bumps_epoch_even_after_the_worker_has_stopped(self):
+        # CodeRabbit, PR #360: a finished worker's delivery can still be
+        # queued, and main.py processes pending events after cleanup -- it
+        # must not start a search after teardown.
+        module = SearchModule()
+        module._worker = None
+        module._index_worker = None
+        module._naming_worker = None
+        module._active_jobs_worker = MagicMock()
+        module._active_jobs_worker.isRunning.return_value = False
+        module._active_jobs_epoch = 3
+        module._pending_active_search = 'beta'
+        module.search_results = []
+        module._execute_search = MagicMock()
+
+        module.cleanup()
+        module._on_active_jobs_fetched({'1001'}, 3, 'acme')
+
+        assert module._active_jobs_epoch == 4
+        module._active_jobs_worker.wait.assert_not_called()
+        module._execute_search.assert_not_called()
 
 
 class TestSearchFinishedCountsShownRows:

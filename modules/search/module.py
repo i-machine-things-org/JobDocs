@@ -700,6 +700,10 @@ class SearchModule(BaseModule):
         # a search against UI state that's already moved on -- same pattern
         # as _naming_scan_id above.
         self._active_jobs_epoch = 0
+        # An Active Jobs Only search submitted while an older fetch is still
+        # running (e.g. right after Clear). That fetch can't be cancelled,
+        # so its delivery runs this term instead of being dropped.
+        self._pending_active_search: Optional[str] = None
 
         # Widget references
         self.search_edit = None
@@ -997,6 +1001,15 @@ class SearchModule(BaseModule):
 
         if self.search_active_only_check.isChecked():
             if self._active_jobs_worker and self._active_jobs_worker.isRunning():
+                # A fetch from before a Clear (or an earlier submission) is
+                # still running and can't be cancelled. Returning silently
+                # here dropped this search (CodeRabbit, PR #360): queue it
+                # instead, so that fetch's delivery runs this term. The
+                # epoch bump stops it running the term it started with.
+                self._active_jobs_epoch += 1
+                self._pending_active_search = search_term
+                self.search_status_label.setText("Checking active jobs…")
+                self.search_btn.setEnabled(False)
                 return
             if not db_integration.is_configured(self._jobboss_settings()):
                 self.show_error(
@@ -1014,6 +1027,7 @@ class SearchModule(BaseModule):
         # instead of replacing these unfiltered results with filtered ones
         # (CodeRabbit, PR #360).
         self._active_jobs_epoch += 1
+        self._pending_active_search = None
         self._active_job_filter = None
         self._execute_search(search_term)
 
@@ -1059,6 +1073,7 @@ class SearchModule(BaseModule):
         self.search_btn.setEnabled(False)
 
         self._active_jobs_epoch += 1
+        self._pending_active_search = None
         epoch = self._active_jobs_epoch
         self._active_jobs_worker = ActiveJobsWorker(self._jobboss_settings())
         self._active_jobs_worker.finished_ok.connect(
@@ -1071,17 +1086,24 @@ class SearchModule(BaseModule):
 
     def _on_active_jobs_fetched(self, job_numbers: set, epoch: int, search_term: str):
         """Slot for ActiveJobsWorker.finished_ok -- ignores a delivery already
-        superseded by a newer search or a clear (see _active_jobs_epoch)."""
+        superseded by a newer search or a clear (see _active_jobs_epoch),
+        unless a search is queued behind this fetch (_pending_active_search):
+        then the fresh job numbers run that search instead."""
         if epoch != self._active_jobs_epoch:
-            return
+            if self._pending_active_search is None:
+                return
+            search_term, self._pending_active_search = self._pending_active_search, None
         self._active_job_filter = job_numbers
         self._execute_search(search_term)
 
     def _on_active_jobs_error(self, message: str, epoch: int):
         """Slot for ActiveJobsWorker.error -- same staleness guard as
-        _on_active_jobs_fetched()."""
+        _on_active_jobs_fetched(). A queued search can't run without the
+        job numbers, so it reports this error too."""
         if epoch != self._active_jobs_epoch:
-            return
+            if self._pending_active_search is None:
+                return
+            self._pending_active_search = None
         self.search_btn.setEnabled(True)
         self.search_status_label.setText("")
         self.show_error("Active Jobs Only", message)
@@ -1475,8 +1497,10 @@ class SearchModule(BaseModule):
         # against UI state that's already been reset) and let it finish in
         # the background. Bumped even when the worker has already stopped:
         # its finished_ok/error delivery is queued to the GUI thread and can
-        # still be pending here (CodeRabbit, PR #360).
+        # still be pending here (CodeRabbit, PR #360). A search queued behind
+        # that fetch is dropped as well.
         self._active_jobs_epoch += 1
+        self._pending_active_search = None
 
         self.search_edit.clear()
         self.search_table.setRowCount(0)
@@ -1971,6 +1995,13 @@ class SearchModule(BaseModule):
             self._naming_scan_id += 1
             self._naming_worker.cancel()
             self._naming_worker.wait()
+        # Bumped even when the worker has already stopped: its finished_ok
+        # delivery is queued to the GUI thread and can still be pending, and
+        # main.py processes pending events after module cleanup -- that
+        # delivery would start a new search after teardown (CodeRabbit, PR
+        # #360, the same gap clear_search() had). Any queued search goes too.
+        self._active_jobs_epoch += 1
+        self._pending_active_search = None
         if self._active_jobs_worker and self._active_jobs_worker.isRunning():
             # No cancel() available (see _start_active_jobs_fetch()'s
             # docstring), so an unbounded wait() here could block app
@@ -1978,11 +2009,9 @@ class SearchModule(BaseModule):
             # wait covers the common case -- a single SELECT normally
             # finishes well under this -- without risking an indefinite
             # hang, and avoids Qt logging "QThread: Destroyed while thread
-            # is still running" for that common case. The epoch bump covers
-            # the rarer case where it's still running after the timeout: its
-            # callbacks drop the late delivery instead of resurrecting a
-            # search against a module mid-teardown.
-            self._active_jobs_epoch += 1
+            # is still running" for that common case. If it's still running
+            # after the timeout, the epoch bump above makes its callbacks
+            # drop the late delivery.
             self._active_jobs_worker.wait(2000)
         self.search_results.clear()
         # Best-effort now, on normal shutdown; the atexit.register fallback
