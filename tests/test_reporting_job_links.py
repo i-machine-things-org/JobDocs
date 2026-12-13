@@ -240,3 +240,40 @@ def test_sub_job_with_only_its_own_folder_still_links(tmp_path):
     mod = _make_module(ctx)
 
     assert mod._resolve_job_links(['30274A'], ['Acme']) == {'30274A': Path(sub_dir).as_uri()}
+
+
+def test_an_older_folder_is_linked_when_the_newest_was_deleted(tmp_path):
+    # CodeRabbit, PR #360: only the newest indexed folder was returned, so a
+    # deleted newest copy sent the link to the parent number (or nowhere)
+    # while an older folder for the same Job ID was still there.
+    cf_root = tmp_path / 'customer_files'
+    old_dir = cf_root / 'Acme' / '30274A_Bracket'
+    old_dir.mkdir(parents=True)
+    parent_dir = cf_root / 'Acme' / '30274_Frame'
+    parent_dir.mkdir(parents=True)
+
+    ctx = _make_app_context(tmp_path, cf_root)
+    index = ctx.get_search_index()
+    index.add_job('', 'Acme', '30274A', 'Bracket', [], str(old_dir), mtime=1.0)
+    index.add_job('', 'Acme', '30274A', 'Bracket', [], str(cf_root / 'Acme' / '30274A_Bracket NEW'), mtime=2.0)
+    index.add_job('', 'Acme', '30274', 'Frame', [], str(parent_dir), mtime=3.0)
+
+    mod = _make_module(ctx)
+    assert mod._resolve_job_links(['30274A'], ['Acme']) == {'30274A': Path(old_dir).as_uri()}
+
+
+def test_folder_outside_the_configured_customer_root_is_not_linked(tmp_path):
+    # CodeRabbit, PR #360: index rows from a root since removed from
+    # Settings stay until an index update purges them; the old share may
+    # still be reachable.
+    cf_root = tmp_path / 'customer_files'
+    (cf_root / 'Acme').mkdir(parents=True)
+    old_dir = tmp_path / 'old_customer_files' / 'Acme' / '30309_Bracket'
+    old_dir.mkdir(parents=True)
+
+    ctx = _make_app_context(tmp_path, cf_root)
+    ctx.get_search_index().add_job('', 'Acme', '30309', 'Bracket', [], str(old_dir))
+
+    mod = _make_module(ctx)
+    assert mod._resolve_job_links(['30309'], ['Acme']) == {}
+

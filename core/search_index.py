@@ -985,7 +985,14 @@ class SearchIndex:
         customer's folder that happens to start with the same digits. Pass
         '' for customer to look up unscoped; that refuses a number whose
         matches span more than one customer instead of letting mtime pick
-        one (same rule as _pick_unambiguous_blueprint_row()).
+        one (same rule as _pick_unambiguous_blueprint_row()). Matches under
+        the same customer name in both roots (standard and ITAR) are refused
+        the same way (CodeRabbit, PR #360).
+
+        'paths' lists every matching folder, newest first, all under that one
+        customer and root: the index can lag a folder deleted since, so a
+        caller that checks the disk tries the next one before giving up
+        (CodeRabbit, PR #360). 'path' is paths[0].
         """
         unique = sorted({(c or '', jn) for c, jn in terms if jn})
         if not unique:
@@ -1000,11 +1007,15 @@ class SearchIndex:
                     params.append(customer)
                 query += " ORDER BY mtime DESC"
                 rows = conn.execute(query, params).fetchall()
-                if not rows or len({row['customer'].casefold() for row in rows}) > 1:
+                if not rows or len({(row['customer'].casefold(), row['prefix']) for row in rows}) > 1:
                     continue
                 row = rows[0]
                 display_customer = f"[ITAR] {row['customer']}" if row['prefix'] == 'ITAR' else row['customer']
-                results[(customer, job_number)] = {'customer': display_customer, 'path': row['path']}
+                results[(customer, job_number)] = {
+                    'customer': display_customer,
+                    'path': row['path'],
+                    'paths': [r['path'] for r in rows],
+                }
         return results
 
     @staticmethod
@@ -1024,11 +1035,13 @@ class SearchIndex:
         under the SAME customer (e.g. "DWG-A rev1.pdf"/"DWG-A rev2.pdf")
         still resolve fine via most-recent-mtime; only a genuine
         between-customer coincidence now refuses to link rather than risk
-        opening a different customer's file.
+        opening a different customer's file. The same customer name under
+        both blueprint roots (standard and ITAR) is refused too (CodeRabbit,
+        PR #360): mtime must not choose between roots either.
         """
         if not rows:
             return None
-        if len({row['customer'] for row in rows}) > 1:
+        if len({(row['customer'], row['prefix']) for row in rows}) > 1:
             return None
         return rows[0]
 
@@ -1092,9 +1105,11 @@ class SearchIndex:
         as find_blueprint_pdf()'s own customer parameter. Pass '' for
         customer to look up unscoped (matches the old behavior for that
         pair only). Returns a dict keyed by the exact (customer, drawing)
-        pair given (case preserved) to {'path'} for every pair a PDF was
-        found for; a pair with no match (including an ambiguous
-        between-customer match) is simply absent.
+        pair given (case preserved) to {'path', 'paths'} for every pair a
+        PDF was found for; a pair with no match (including an ambiguous
+        between-customer or between-root match) is simply absent. 'paths'
+        lists every match, newest first, so a caller that finds the newest
+        deleted since indexing can try the next (CodeRabbit, PR #360).
         """
         unique = sorted({(c or '', d) for c, d in terms if d})
         if not unique:
@@ -1114,7 +1129,8 @@ class SearchIndex:
                 rows = conn.execute(query, params).fetchall()
                 row = self._pick_unambiguous_blueprint_row(rows)
                 if row is not None:
-                    results[(customer, drawing)] = {'path': os.path.join(row['dir_path'], row['filename'])}
+                    paths = [os.path.join(r['dir_path'], r['filename']) for r in rows]
+                    results[(customer, drawing)] = {'path': paths[0], 'paths': paths}
         return results
 
     def search_jobs(

@@ -167,9 +167,11 @@ class TestFindBlueprintPdfs:
         _insert_bp_file(index, customer='Acme', filename='DWG-A.pdf', dir_path='C:/Blueprints/Acme')
         _insert_bp_file(index, customer='Acme', filename='DWG-B.pdf', dir_path='C:/Blueprints/Acme')
         found = index.find_blueprint_pdfs([('Acme', 'DWG-A'), ('Acme', 'DWG-B'), ('Acme', 'DWG-NOPE')])
+        dwg_a = os.path.join('C:/Blueprints/Acme', 'DWG-A.pdf')
+        dwg_b = os.path.join('C:/Blueprints/Acme', 'DWG-B.pdf')
         assert found == {
-            ('Acme', 'DWG-A'): {'path': os.path.join('C:/Blueprints/Acme', 'DWG-A.pdf')},
-            ('Acme', 'DWG-B'): {'path': os.path.join('C:/Blueprints/Acme', 'DWG-B.pdf')},
+            ('Acme', 'DWG-A'): {'path': dwg_a, 'paths': [dwg_a]},
+            ('Acme', 'DWG-B'): {'path': dwg_b, 'paths': [dwg_b]},
         }
 
     def test_empty_or_blank_input_returns_empty(self, tmp_path):
@@ -188,13 +190,34 @@ class TestFindBlueprintPdfs:
         _insert_bp_file(index, customer='Beta', filename='DWG-SHARED.pdf', dir_path='C:/Blueprints/Beta')
         found = index.find_blueprint_pdfs([('Acme', 'DWG-SHARED'), ('Beta', 'DWG-SHARED')])
         assert ('Acme', 'DWG-SHARED') not in found
-        assert found[('Beta', 'DWG-SHARED')] == {'path': os.path.join('C:/Blueprints/Beta', 'DWG-SHARED.pdf')}
+        assert found[('Beta', 'DWG-SHARED')]['path'] == os.path.join('C:/Blueprints/Beta', 'DWG-SHARED.pdf')
 
     def test_blank_customer_falls_back_to_unscoped_lookup(self, tmp_path):
         index = _make_index(tmp_path)
         _insert_bp_file(index, customer='Acme', filename='DWG-A.pdf', dir_path='C:/Blueprints/Acme')
         found = index.find_blueprint_pdfs([('', 'DWG-A')])
-        assert found[('', 'DWG-A')] == {'path': os.path.join('C:/Blueprints/Acme', 'DWG-A.pdf')}
+        assert found[('', 'DWG-A')]['path'] == os.path.join('C:/Blueprints/Acme', 'DWG-A.pdf')
+
+    def test_lists_every_match_newest_first(self, tmp_path):
+        # CodeRabbit, PR #360: with only the newest returned, deleting rev2
+        # hid rev1 from the caller's existence check.
+        index = _make_index(tmp_path)
+        _insert_bp_file(index, customer='Acme', filename='DWG-A rev1.pdf', dir_path='C:/BP/Acme', mtime=1.0)
+        _insert_bp_file(index, customer='Acme', filename='DWG-A rev2.pdf', dir_path='C:/BP/Acme', mtime=2.0)
+        match = index.find_blueprint_pdfs([('Acme', 'DWG-A')])[('Acme', 'DWG-A')]
+        assert match['paths'] == [os.path.join('C:/BP/Acme', 'DWG-A rev2.pdf'),
+                                  os.path.join('C:/BP/Acme', 'DWG-A rev1.pdf')]
+        assert match['path'] == match['paths'][0]
+
+    def test_refuses_a_match_spanning_both_roots(self, tmp_path):
+        # CodeRabbit, PR #360: "Acme" under both blueprint roots is two
+        # folders; mtime must not pick the root.
+        index = _make_index(tmp_path)
+        _insert_bp_file(index, prefix='BP', customer='Acme', filename='DWG-A.pdf', dir_path='C:/BP/Acme', mtime=1.0)
+        _insert_bp_file(index, prefix='ITAR-BP', customer='Acme', filename='DWG-A.pdf',
+                        dir_path='C:/ITAR-BP/Acme', mtime=2.0)
+        assert index.find_blueprint_pdfs([('Acme', 'DWG-A')]) == {}
+        assert index.find_blueprint_pdf('DWG-A', customer='Acme') is None
 
 
 class TestFindJobsByNumbers:
@@ -225,10 +248,23 @@ class TestFindJobsByNumbers:
 
     def test_unscoped_lookup_takes_the_newest_folder_of_a_single_customer(self, tmp_path):
         index = _make_index(tmp_path)
+        index.add_job('ITAR', 'Acme', '30274', 'Frame', [], 'C:/ITAR/Acme/30274_Frame', mtime=1.0)
+        index.add_job('ITAR', 'Acme', '30274', 'Frame copy', [], 'C:/ITAR/Acme/30274_Frame copy', mtime=2.0)
+        found = index.find_jobs_by_numbers([('', '30274')])
+        assert found[('', '30274')] == {
+            'customer': '[ITAR] Acme',
+            'path': 'C:/ITAR/Acme/30274_Frame copy',
+            'paths': ['C:/ITAR/Acme/30274_Frame copy', 'C:/ITAR/Acme/30274_Frame'],
+        }
+
+    @pytest.mark.parametrize('customer', ['', 'Acme'])
+    def test_refuses_a_number_under_the_same_customer_in_both_roots(self, tmp_path, customer):
+        # CodeRabbit, PR #360: the same customer name under the standard
+        # and ITAR roots is two folders; mtime must not pick the root.
+        index = _make_index(tmp_path)
         index.add_job('', 'Acme', '30274', 'Frame', [], 'C:/CF/Acme/30274_Frame', mtime=1.0)
         index.add_job('ITAR', 'Acme', '30274', 'Frame', [], 'C:/ITAR/Acme/30274_Frame', mtime=2.0)
-        found = index.find_jobs_by_numbers([('', '30274')])
-        assert found[('', '30274')] == {'customer': '[ITAR] Acme', 'path': 'C:/ITAR/Acme/30274_Frame'}
+        assert index.find_jobs_by_numbers([(customer, '30274')]) == {}
 
     def test_empty_or_blank_input_returns_empty(self, tmp_path):
         index = _make_index(tmp_path)
