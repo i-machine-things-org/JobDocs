@@ -564,6 +564,56 @@ def test_job_folder_outside_the_configured_customer_root_is_not_searched(tmp_pat
     assert mod._resolve_drawing_links(['30309'], ['DWG-A'], ['Acme']) == [None]
 
 
+def _symlink_or_skip(target, link):
+    try:
+        os.symlink(target, link)
+    except (OSError, NotImplementedError):
+        pytest.skip("can't create symlinks here")
+
+
+def test_job_folder_symlink_into_a_removed_blueprint_root_is_not_linked(tmp_path):
+    # CodeRabbit, PR #363: with link_type 'symbolic', a job's PDF is a
+    # symlink into blueprint storage. Its folder is under the customer
+    # root, but the file it opens can be on a blueprint root since removed
+    # from Settings.
+    cf_root = tmp_path / 'customer_files'
+    bp_root = tmp_path / 'blueprints'
+    bp_root.mkdir()
+    old_pdf = tmp_path / 'old_blueprints' / 'Acme' / 'DWG-A.pdf'
+    old_pdf.parent.mkdir(parents=True)
+    old_pdf.write_bytes(b'%PDF-1.4 old share')
+    job_dir = cf_root / 'Acme' / '30309_Bracket'
+    job_dir.mkdir(parents=True)
+    _symlink_or_skip(old_pdf, job_dir / 'DWG-A.pdf')
+
+    ctx = _make_app_context(tmp_path, cf_root, bp_root)
+    ctx.get_search_index().add_job('', 'Acme', '30309', 'Bracket', [], str(job_dir))
+
+    mod = _make_module(ctx)
+    assert mod._resolve_drawing_links(['30309'], ['DWG-A'], ['Acme']) == [None]
+
+    # The refused link doesn't stop the search: a real copy next to it is
+    # still found.
+    (job_dir / 'DWG-A rev1.pdf').write_bytes(b'%PDF-1.4 real file')
+    assert mod._resolve_drawing_links(['30309'], ['DWG-A'], ['Acme']) == [(job_dir / 'DWG-A rev1.pdf').as_uri()]
+
+
+def test_job_folder_symlink_into_a_configured_blueprint_root_is_linked(tmp_path):
+    cf_root = tmp_path / 'customer_files'
+    bp_pdf = tmp_path / 'blueprints' / 'Acme' / 'DWG-A.pdf'
+    bp_pdf.parent.mkdir(parents=True)
+    bp_pdf.write_bytes(b'%PDF-1.4 blueprint')
+    job_dir = cf_root / 'Acme' / '30309_Bracket'
+    job_dir.mkdir(parents=True)
+    _symlink_or_skip(bp_pdf, job_dir / 'DWG-A.pdf')
+
+    ctx = _make_app_context(tmp_path, cf_root, tmp_path / 'blueprints')
+    ctx.get_search_index().add_job('', 'Acme', '30309', 'Bracket', [], str(job_dir))
+
+    mod = _make_module(ctx)
+    assert mod._resolve_drawing_links(['30309'], ['DWG-A'], ['Acme']) == [(job_dir / 'DWG-A.pdf').as_uri()]
+
+
 def test_a_shared_job_folder_is_listed_once_per_export(tmp_path, monkeypatch):
     # CodeRabbit, PR #360: sub-jobs without their own folder all fall back
     # to the parent's, which was listed once per row. Each row must still

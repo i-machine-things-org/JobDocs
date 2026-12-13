@@ -2071,6 +2071,7 @@ class ReportingModule(BaseModule):
             # share one parent folder (CodeRabbit, PR #360). Only the
             # listing is shared; each row still matches its own Drawing.
             listings: Dict[str, Optional[List[str]]] = {}
+            link_roots = cf_roots + bp_roots
 
             def _listing(folder: str) -> Optional[List[str]]:
                 if folder not in listings:
@@ -2089,11 +2090,16 @@ class ReportingModule(BaseModule):
                         continue
                     # isfile(), same as the indexed path's check: a folder
                     # named like "DWG-A.pdf" must not be linked in place of
-                    # a real PDF (CodeRabbit, PR #360).
+                    # a real PDF (CodeRabbit, PR #360). The file's own real
+                    # location is checked too, not just its folder's: with
+                    # link_type 'symbolic' it's a symlink into blueprint
+                    # storage, which may be a root since removed from
+                    # Settings (CodeRabbit, PR #363).
                     pdf_name = next(
                         (name for name in names
                          if term_lower in name.lower() and name.lower().endswith('.pdf')
-                         and os.path.isfile(os.path.join(job_dir, name))),
+                         and os.path.isfile(os.path.join(job_dir, name))
+                         and _path_is_under(os.path.join(job_dir, name), link_roots)),
                         None,
                     )
                     if pdf_name:
