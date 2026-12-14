@@ -970,6 +970,50 @@ def test_pdf_export_fails_when_the_pdf_cannot_be_written(qapp, tmp_path, monkeyp
     assert not unwritable.exists()
 
 
+def test_pdf_export_fails_when_the_write_is_incomplete(qapp, tmp_path, monkeypatch):
+    """CodeRabbit, PR #360 promotion review: Qt's PDF engine closes the
+    destination and reports Idle, not Error, even when the write stopped
+    partway through (e.g. the disk filled up mid-print), so the printer-
+    state check alone missed a truncated file.
+    """
+    import PyQt6.QtGui
+
+    real_document = PyQt6.QtGui.QTextDocument
+
+    class _TruncatingDocument(real_document):
+        def print(self, printer):
+            # A disk filling up mid-write: some bytes land, but not the
+            # trailer/%%EOF a complete PDF ends with, and the printer's own
+            # state stays at its default (Idle) -- this stub isn't the real
+            # Qt PDF engine that would otherwise produce that same mismatch.
+            with open(printer.outputFileName(), 'wb') as f:
+                f.write(b'%PDF-1.4\n% truncated, no trailer')
+
+    monkeypatch.setattr(PyQt6.QtGui, 'QTextDocument', _TruncatingDocument)
+
+    cf_root = tmp_path / 'customer_files'
+    cf_root.mkdir()
+    report_def = REPORTS['Job Report']
+    mod = ReportingModule()
+    mod.initialize(_make_app_context(tmp_path, cf_root))
+    mod._last_report_type = 'Job Report'
+    mod._last_customer_facing = False
+    mod._last_filters = {}
+    _populate_report_table(mod, report_def)
+
+    _mock_export_dialog(monkeypatch, 'pdf', 'disk')
+    out = tmp_path / 'out.pdf'
+    monkeypatch.setattr(QFileDialog, 'getSaveFileName', staticmethod(lambda *_a, **_k: (str(out), '')))
+    errors, infos = [], []
+    monkeypatch.setattr(mod, 'show_error', lambda title, _msg: errors.append(title))
+    monkeypatch.setattr(mod, 'show_info', lambda title, _msg: infos.append(title))
+
+    mod.export_report()
+
+    assert errors == ["Export Failed"]
+    assert infos == []
+
+
 def test_customer_facing_filename_replaces_control_characters():
     # CodeRabbit, PR #360: a tab survives sanitize_filename(), and Windows
     # refuses it in a file name -- the "Open with default program" export
