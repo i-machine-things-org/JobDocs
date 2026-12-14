@@ -658,12 +658,13 @@ class TestPerformSearchActiveJobsGating:
         module._active_jobs_worker = MagicMock()
         module._active_jobs_worker.isRunning.return_value = True
         module._active_jobs_epoch = 3
+        module._active_jobs_fetch_epoch = 3  # the running fetch's own epoch
 
         module.perform_search()
 
         module.show_error.assert_not_called()
         module._execute_search.assert_not_called()
-        assert module._pending_active_search == 'acme'
+        assert module._pending_active_search == (3, 'acme')
         assert module._active_jobs_epoch == 4
         module.search_btn.setEnabled.assert_called_with(False)
         module.search_status_label.setText.assert_called_with("Checking active jobs…")
@@ -678,6 +679,7 @@ class TestPerformSearchActiveJobsGating:
         module._active_jobs_worker.isRunning.return_value = True
         module._active_jobs_epoch = 3
         old_fetch_epoch = 3
+        module._active_jobs_fetch_epoch = old_fetch_epoch
         module._active_jobs_epoch += 1  # what clear_search() does
         module.search_edit.text.return_value = 'beta'
 
@@ -691,7 +693,7 @@ class TestPerformSearchActiveJobsGating:
     def test_queued_search_reports_the_old_fetchs_error(self):
         module = _make_module_for_perform_search()
         module._active_jobs_epoch = 4
-        module._pending_active_search = 'beta'
+        module._pending_active_search = (3, 'beta')
 
         module._on_active_jobs_error("Active jobs query failed (OSError)", 3)
 
@@ -699,6 +701,40 @@ class TestPerformSearchActiveJobsGating:
         module.search_btn.setEnabled.assert_called_with(True)
         assert module._pending_active_search is None
         module._execute_search.assert_not_called()
+
+    def test_a_different_stale_fetchs_delivery_does_not_steal_a_queued_search(self):
+        """CodeRabbit, PR #360 promotion review: fetch A can stop (isRunning()
+        already False) while its finished_ok delivery is still queued on the
+        GUI thread. If a first Enter then starts fetch B (since A looks
+        stopped) and a second Enter queues a search behind B, A's stale
+        delivery arriving before B's real one must not consume that queued
+        search -- only a delivery whose own epoch matches the one the search
+        was actually queued behind may. A bare "is something pending" check
+        (the bug here) can't tell A's delivery apart from B's.
+        """
+        module = _make_module_for_perform_search()
+        module.search_active_only_check.isChecked.return_value = True
+        module._active_jobs_worker = MagicMock()
+        module._active_jobs_worker.isRunning.return_value = True
+        fetch_b_epoch = 10
+        module._active_jobs_epoch = fetch_b_epoch
+        module._active_jobs_fetch_epoch = fetch_b_epoch  # B is the running fetch
+        module.search_edit.text.return_value = 'gamma'
+
+        module.perform_search()  # queues 'gamma' behind fetch B
+        assert module._pending_active_search == (fetch_b_epoch, 'gamma')
+
+        # Fetch A: an older, already-superseded fetch, not the one 'gamma'
+        # is queued behind -- its stale delivery must be dropped outright.
+        module._on_active_jobs_fetched({'STALE'}, fetch_b_epoch - 1, 'alpha')
+        module._execute_search.assert_not_called()
+        assert module._pending_active_search == (fetch_b_epoch, 'gamma')
+
+        # Fetch B's own delivery still fulfills the queued search correctly.
+        module._on_active_jobs_fetched({'FRESH'}, fetch_b_epoch, 'bravo')
+        assert module._active_job_filter == {'FRESH'}
+        module._execute_search.assert_called_once_with('gamma')
+        assert module._pending_active_search is None
 
     def test_checkbox_checked_and_configured_starts_fetch_instead_of_searching(self):
         module = _make_module_for_perform_search()
@@ -842,7 +878,7 @@ class TestClearSearchAndCleanupHandleActiveJobsWorker:
         module._active_jobs_worker = MagicMock()
         module._active_jobs_worker.isRunning.return_value = True
         module._active_jobs_epoch = 4
-        module._pending_active_search = 'beta'
+        module._pending_active_search = (3, 'beta')
         module._execute_search = MagicMock()
 
         module.clear_search()
@@ -891,7 +927,7 @@ class TestClearSearchAndCleanupHandleActiveJobsWorker:
         module._active_jobs_worker = MagicMock()
         module._active_jobs_worker.isRunning.return_value = False
         module._active_jobs_epoch = 3
-        module._pending_active_search = 'beta'
+        module._pending_active_search = (3, 'beta')
         module.search_results = []
         module._execute_search = MagicMock()
 

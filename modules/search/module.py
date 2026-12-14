@@ -18,7 +18,7 @@ import tempfile
 from pathlib import Path
 from datetime import datetime
 from types import MappingProxyType
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 from PyQt6.QtWidgets import (
     QWidget, QMessageBox, QTableWidgetItem, QApplication, QMenu,
     QTreeWidget, QTreeWidgetItem, QHeaderView, QAbstractItemView,
@@ -700,10 +700,21 @@ class SearchModule(BaseModule):
         # a search against UI state that's already moved on -- same pattern
         # as _naming_scan_id above.
         self._active_jobs_epoch = 0
+        # The epoch _start_active_jobs_fetch() gave the fetch currently
+        # running in self._active_jobs_worker (None if none is). Distinct
+        # from _active_jobs_epoch, which keeps moving (e.g. a search run
+        # with the box unchecked bumps it without starting a new fetch) --
+        # this one only changes when a new fetch actually starts, so it
+        # still identifies that fetch after _active_jobs_epoch has moved on.
+        self._active_jobs_fetch_epoch: Optional[int] = None
         # An Active Jobs Only search submitted while an older fetch is still
-        # running (e.g. right after Clear). That fetch can't be cancelled,
-        # so its delivery runs this term instead of being dropped.
-        self._pending_active_search: Optional[str] = None
+        # running (e.g. right after Clear): (epoch, term), bound to
+        # _active_jobs_fetch_epoch at the time of queuing so only that
+        # fetch's own delivery can run it -- a second, still-stale delivery
+        # arriving first must not steal it (CodeRabbit, PR #360 promotion
+        # review). That fetch can't be cancelled, so its delivery runs this
+        # term instead of being dropped.
+        self._pending_active_search: Optional[Tuple[int, str]] = None
 
         # Widget references
         self.search_edit = None
@@ -1006,8 +1017,15 @@ class SearchModule(BaseModule):
                 # here dropped this search (CodeRabbit, PR #360): queue it
                 # instead, so that fetch's delivery runs this term. The
                 # epoch bump stops it running the term it started with.
+                # Bound to _active_jobs_fetch_epoch (the running fetch's own
+                # identity), not the just-bumped _active_jobs_epoch: a
+                # different, already-stale fetch's delivery can otherwise
+                # still be sitting in the Qt event queue and reach a handler
+                # first, and a bare "is something pending" check can't tell
+                # it apart from the one this search is actually waiting on
+                # (CodeRabbit, PR #360 promotion review).
                 self._active_jobs_epoch += 1
-                self._pending_active_search = search_term
+                self._pending_active_search = (self._active_jobs_fetch_epoch, search_term)
                 self.search_status_label.setText("Checking active jobs…")
                 self.search_btn.setEnabled(False)
                 return
@@ -1075,6 +1093,7 @@ class SearchModule(BaseModule):
         self._active_jobs_epoch += 1
         self._pending_active_search = None
         epoch = self._active_jobs_epoch
+        self._active_jobs_fetch_epoch = epoch
         self._active_jobs_worker = ActiveJobsWorker(self._jobboss_settings())
         self._active_jobs_worker.finished_ok.connect(
             lambda job_numbers, e=epoch, t=search_term: self._on_active_jobs_fetched(job_numbers, e, t)
@@ -1087,21 +1106,28 @@ class SearchModule(BaseModule):
     def _on_active_jobs_fetched(self, job_numbers: set, epoch: int, search_term: str):
         """Slot for ActiveJobsWorker.finished_ok -- ignores a delivery already
         superseded by a newer search or a clear (see _active_jobs_epoch),
-        unless a search is queued behind this fetch (_pending_active_search):
-        then the fresh job numbers run that search instead."""
+        unless a search is queued behind THIS delivery's own fetch
+        (_pending_active_search, bound by epoch): then the fresh job
+        numbers run that search instead. A second fetch's still-stale
+        delivery landing first must not consume a search queued behind a
+        different one (CodeRabbit, PR #360 promotion review) -- matching
+        the bound epoch, not just finding something pending, is what tells
+        them apart."""
         if epoch != self._active_jobs_epoch:
-            if self._pending_active_search is None:
+            if self._pending_active_search is None or self._pending_active_search[0] != epoch:
                 return
-            search_term, self._pending_active_search = self._pending_active_search, None
+            search_term = self._pending_active_search[1]
+            self._pending_active_search = None
         self._active_job_filter = job_numbers
         self._execute_search(search_term)
 
     def _on_active_jobs_error(self, message: str, epoch: int):
         """Slot for ActiveJobsWorker.error -- same staleness guard as
         _on_active_jobs_fetched(). A queued search can't run without the
-        job numbers, so it reports this error too."""
+        job numbers, so it reports this error too, but only if it was
+        actually queued behind this fetch (see _on_active_jobs_fetched)."""
         if epoch != self._active_jobs_epoch:
-            if self._pending_active_search is None:
+            if self._pending_active_search is None or self._pending_active_search[0] != epoch:
                 return
             self._pending_active_search = None
         self.search_btn.setEnabled(True)
