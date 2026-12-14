@@ -62,6 +62,33 @@ def _neutralize_formula_cell(value: str) -> str:
     return f"'{value}"
 
 
+def _path_is_under(path: str, roots: List[str]) -> bool:
+    """True if path's real location is inside one of roots, which must
+    already be os.path.normcase(os.path.realpath(...))'d -- same check as
+    SearchModule._is_within_permitted_roots(). Excel links use it so an index
+    row left over from a root since removed from Settings is never linked
+    while that old share is still reachable (CodeRabbit, PR #360).
+    """
+    real = os.path.normcase(os.path.realpath(path))
+    for root in roots:
+        try:
+            if os.path.commonpath([real, root]) == root:
+                return True
+        except ValueError:
+            continue  # different drive/mount -- not a match
+    return False
+
+
+def _first_live_dir(match: Optional[Dict], roots: List[str]) -> Optional[str]:
+    """The newest of a find_jobs_by_numbers() match's folders that is under
+    roots and still a directory. Every candidate is tried, not just the
+    newest: the index can lag a folder deleted since (CodeRabbit, PR #360).
+    """
+    if not match:
+        return None
+    return next((p for p in match['paths'] if _path_is_under(p, roots) and os.path.isdir(p)), None)
+
+
 # Deliberately narrower than what int()/float() themselves accept: no
 # exponent notation ("1e5"), no "nan"/"inf"/"infinity" text, no leading "+".
 # float("nan")/float("inf") both succeed in plain Python, which would
@@ -176,6 +203,11 @@ def _default_export_filename(report_type: Optional[str], fmt: str) -> str:
     return f"JD_{_report_name_words(report_type)}.{fmt}"
 
 
+# sanitize_filename() leaves control characters (tab, CR, ...) alone, and
+# Windows refuses them in a file name.
+_CONTROL_CHARS_RE = re.compile(r'[\x00-\x1f\x7f]')
+
+
 def _customer_facing_export_filename(customer: str, report_type: Optional[str], fmt: str) -> str:
     """"JD-<Customer>-<ReportName><YYYYMMDD>.<fmt>" -- the naming convention
     for a customer-facing export (see ReportDefinition.
@@ -185,9 +217,12 @@ def _customer_facing_export_filename(customer: str, report_type: Optional[str], 
 
     customer is free text straight out of the JobBOSS DB, not guaranteed to
     be filename-safe (unlike report_type, which only ever comes from this
-    app's own REPORT_TYPES) -- run through sanitize_filename() first.
+    app's own REPORT_TYPES) -- run through sanitize_filename() first. Control
+    characters are replaced too: a JobBOSS customer typed with a tab would
+    otherwise fail the "Open with default program" export, which writes this
+    name with no Save dialog to fix it in (CodeRabbit, PR #360).
     """
-    safe_customer = sanitize_filename(customer).strip() or 'Customer'
+    safe_customer = _CONTROL_CHARS_RE.sub('_', sanitize_filename(customer)).strip() or 'Customer'
     datestamp = datetime.now().strftime('%Y%m%d')
     return f"JD-{safe_customer}-{_report_name_words(report_type)}{datestamp}.{fmt}"
 
@@ -1496,6 +1531,19 @@ class ReportingModule(BaseModule):
         else:
             default_name = _default_export_filename(self._last_report_type, fmt)
 
+        # A Reports folder created just so the Save dialog could open in it.
+        # Removed again, if still empty, whenever this export ends without
+        # writing into it: Cancel, a report change, a failed write, or a
+        # file saved somewhere else (CodeRabbit, PR #360).
+        new_reports_dir = None
+
+        def discard_unused_reports_dir():
+            if new_reports_dir:
+                try:
+                    os.rmdir(new_reports_dir)  # only succeeds while it's empty
+                except OSError:
+                    pass
+
         if destination == 'disk':
             # Defaults into that customer's own Reports folder instead of
             # Qt's remembered last-used directory (or the process's CWD, if
@@ -1504,12 +1552,16 @@ class ReportingModule(BaseModule):
             # navigate there by hand every time. Falls back to a bare
             # filename (Qt's own default behavior) if no matching customer
             # folder is found on disk.
-            reports_dir = self._customer_reports_dir(single_customer) if single_customer else None
+            reports_dir, created = (
+                self._ensure_customer_reports_dir(single_customer) if single_customer else (None, False)
+            )
+            new_reports_dir = reports_dir if created else None
             default_path = os.path.join(reports_dir, default_name) if reports_dir else default_name
             file_path, _selected_filter = QFileDialog.getSaveFileName(
                 self._widget, "Export Report", default_path, self._EXPORT_FILTERS[fmt]
             )
             if not file_path:
+                discard_unused_reports_dir()
                 return
             if not file_path.lower().endswith(f'.{fmt}'):
                 file_path += f'.{fmt}'
@@ -1529,6 +1581,7 @@ class ReportingModule(BaseModule):
             file_path = str(Path(tempfile.gettempdir()) / temp_name)
 
         if self._report_revision != revision_at_start:
+            discard_unused_reports_dir()
             self.show_error(
                 "Report Changed",
                 "A new report finished loading while the export dialog was open, so nothing was "
@@ -1539,8 +1592,10 @@ class ReportingModule(BaseModule):
         try:
             getattr(self, self._EXPORT_METHODS_BY_FORMAT[fmt])(file_path)
         except Exception as e:
+            discard_unused_reports_dir()
             self.show_error("Export Failed", f"Failed to export report:\n{str(e)}")
             return
+        discard_unused_reports_dir()
 
         if destination == 'app':
             if not QDesktopServices.openUrl(QUrl.fromLocalFile(file_path)):
@@ -1677,12 +1732,20 @@ class ReportingModule(BaseModule):
         printer.setOutputFileName(file_path)
         printer.setPageOrientation(QPageLayout.Orientation.Landscape)
         document.print(printer)
+        # print() returns nothing. A PDF Qt couldn't open for writing (a
+        # read-only share, a file open in another program) only shows up as
+        # the printer's Error state, so without this the export said
+        # "Export Successful" for a file that was never written (CodeRabbit,
+        # PR #360). The state belongs to this print, so an older file at
+        # the same path can't hide the failure.
+        if printer.printerState() == QPrinter.PrinterState.Error:
+            raise OSError(f"Couldn't write the PDF to {file_path}")
 
     def _export_xlsx(self, file_path: str):
         from openpyxl import Workbook
 
         title_block = self._export_title_block()
-        headers, data_rows = self._export_table_rows()
+        headers, raw_rows = self._export_table_rows()
         # Neutralizing here (not just in _export_csv) matters for xlsx too --
         # openpyxl auto-detects data_type='f' (formula) for any plain string
         # cell value starting with "=", so an unprefixed JobBOSS note would
@@ -1690,7 +1753,10 @@ class ReportingModule(BaseModule):
         # heuristically treats as one. Safe to do once, upfront: date/numeric
         # columns never start with a trigger char, so the highlight lookup
         # below (which reads these same data_rows by index) is unaffected.
-        data_rows = [[_neutralize_formula_cell(v) for v in row] for row in data_rows]
+        # Links are resolved from raw_rows instead: an escaped "'-076A" would
+        # never match "-076A.pdf", and "'+Acme" would scope the lookup to the
+        # wrong customer (CodeRabbit, PR #360).
+        data_rows = [[_neutralize_formula_cell(v) for v in row] for row in raw_rows]
         report_def = self._effective_report_def()
 
         department_col = None
@@ -1716,12 +1782,23 @@ class ReportingModule(BaseModule):
             report_def.columns.index('customer')
             if report_def is not None and 'customer' in report_def.columns else None
         )
-        row_customers = [row[customer_col_idx] for row in data_rows] if customer_col_idx is not None else None
+        row_customers = [row[customer_col_idx] for row in raw_rows] if customer_col_idx is not None else None
 
         job_link_map: Dict[str, str] = {}
         if report_def is not None and report_def.job_number_column in report_def.columns:
             job_col_idx = report_def.columns.index(report_def.job_number_column)
-            job_link_map = self._resolve_job_links([row[job_col_idx] for row in data_rows], row_customers)
+            job_values = [row[job_col_idx] for row in raw_rows]
+            raw_link_map = self._resolve_job_links(job_values, row_customers)
+            # The writer looks each link up by the escaped text it writes, so
+            # re-key the map by that text. Two raw values that escape to the
+            # same text get no link rather than one taking the other's.
+            raw_by_cell: Dict[str, set] = {}
+            for value in job_values:
+                raw_by_cell.setdefault(_neutralize_formula_cell(value), set()).add(value)
+            job_link_map = {
+                cell: raw_link_map[next(iter(raws))] for cell, raws in raw_by_cell.items()
+                if len(raws) == 1 and next(iter(raws)) in raw_link_map
+            }
 
         drawing_links: Optional[List[Optional[str]]] = None
         if (report_def is not None and report_def.drawing_column in report_def.columns
@@ -1729,8 +1806,8 @@ class ReportingModule(BaseModule):
             drawing_col_idx = report_def.columns.index(report_def.drawing_column)
             job_col_idx = report_def.columns.index(report_def.job_number_column)
             drawing_links = self._resolve_drawing_links(
-                [row[job_col_idx] for row in data_rows],
-                [row[drawing_col_idx] for row in data_rows],
+                [row[job_col_idx] for row in raw_rows],
+                [row[drawing_col_idx] for row in raw_rows],
                 row_customers,
             )
 
@@ -1794,10 +1871,13 @@ class ReportingModule(BaseModule):
         unknown, and an empty scope would search every customer. If the
         same Job ID shows on rows that resolve to different folders, that
         Job ID is left unlinked too, since the map is keyed by the text.
+        Only folders under the customer roots currently in Settings are
+        linked (see _path_is_under()).
         """
         search_index = self.app_context.get_search_index()
         if search_index is None or not search_index.is_populated():
             return {}
+        cf_roots, _bp_roots = self._configured_roots()
 
         index_customers = (
             self._index_customer_names(customers) if customers is not None else [''] * len(job_numbers)
@@ -1829,10 +1909,10 @@ class ReportingModule(BaseModule):
         for i, keys in keys_by_row.items():
             uri = None
             for key in keys:
-                match = found.get(key)
-                if match and os.path.isdir(match['path']):
+                job_dir = _first_live_dir(found.get(key), cf_roots)
+                if job_dir:
                     try:
-                        uri = Path(match['path']).as_uri()
+                        uri = Path(job_dir).as_uri()
                     except ValueError:
                         uri = None
                     break
@@ -1902,18 +1982,29 @@ class ReportingModule(BaseModule):
         if search_index is None or not search_index.is_populated():
             return results
 
+        cf_roots, bp_roots = self._configured_roots()
         terms = [(d or '').strip() for d in drawings]
         raw_customers = (
             [(c or '').strip() for c in customers] if customers is not None else [''] * row_count
         )
+        aliases = self._load_customer_aliases() if customers is not None else {}
+        folder_customers = (
+            self._index_customer_names(raw_customers, aliases) if customers is not None else raw_customers
+        )
+
+        def _alias_supersedes_raw(i: int) -> bool:
+            target = aliases.get(raw_customers[i].upper())
+            return bool(target) and target.strip().casefold() == folder_customers[i].strip().casefold()
+
         # The confirmed folder name first, then the raw JobBOSS value: the
         # blueprints tree can still have a folder named exactly like the
-        # JobBOSS value even when the customer-files folder resolves to a
-        # different (aliased/abbreviated) name. Both identify the row's own
-        # customer, so neither can link another customer's drawing.
-        folder_customers = self._index_customer_names(raw_customers) if customers is not None else raw_customers
+        # JobBOSS value when the customer-files folder matched an
+        # abbreviation. Not when a confirmed alias chose the folder, though
+        # (CodeRabbit, PR #360): an alias is how a user fixes a raw name that
+        # matches a different customer's folder, so a blueprint folder with
+        # the raw name may well be that other customer's.
         lookup_customers = [
-            (folder_customers[i],) if folder_customers[i] == raw_customers[i]
+            (folder_customers[i],) if folder_customers[i] == raw_customers[i] or _alias_supersedes_raw(i)
             else (folder_customers[i], raw_customers[i])
             for i in range(row_count)
         ]
@@ -1936,11 +2027,19 @@ class ReportingModule(BaseModule):
             found = {}
 
         def _indexed_path(i: int) -> Optional[str]:
+            # Every indexed candidate is tried, newest first: the newest may
+            # have been deleted since indexing while an older revision of
+            # the same drawing is still there (CodeRabbit, PR #360).
             for customer in lookup_customers[i]:
                 match = found.get((customer, terms[i]))
-                if match and os.path.isfile(match['path']):
-                    return match['path']
+                for path in (match['paths'] if match else ()):
+                    if _path_is_under(path, bp_roots) and os.path.isfile(path):
+                        return path
             return None
+
+        indexed = [
+            _indexed_path(i) if terms[i] and not unknown_customer[i] else None for i in range(row_count)
+        ]
 
         # Only rows whose indexed match is missing or stale (deleted since
         # indexing) need the job-folder fallback -- a valid blueprints-index
@@ -1950,7 +2049,7 @@ class ReportingModule(BaseModule):
         job_keys: Dict[int, List[Tuple[str, str]]] = {}
         for i in range(row_count):
             term = terms[i]
-            if not term or unknown_customer[i] or _indexed_path(i) is not None:
+            if not term or unknown_customer[i] or indexed[i] is not None:
                 continue
             # Scoped to the row's own customer folder, same as
             # _resolve_job_links() (CodeRabbit, PR #360) -- an unscoped
@@ -1968,27 +2067,44 @@ class ReportingModule(BaseModule):
                 job_matches = search_index.find_jobs_by_numbers(list({k for keys in job_keys.values() for k in keys}))
             except sqlite3.Error:
                 job_matches = {}
+            # Listed once per folder for the whole export: many sub-jobs can
+            # share one parent folder (CodeRabbit, PR #360). Only the
+            # listing is shared; each row still matches its own Drawing.
+            listings: Dict[str, Optional[List[str]]] = {}
+            link_roots = cf_roots + bp_roots
+
+            def _listing(folder: str) -> Optional[List[str]]:
+                if folder not in listings:
+                    try:
+                        listings[folder] = os.listdir(folder)
+                    except OSError:
+                        listings[folder] = None
+                return listings[folder]
+
             for i, keys in job_keys.items():
                 term_lower = terms[i].lower()
                 for key in keys:
-                    job_match = job_matches.get(key)
-                    if not job_match or not os.path.isdir(job_match['path']):
+                    job_dir = _first_live_dir(job_matches.get(key), cf_roots)
+                    names = _listing(job_dir) if job_dir else None
+                    if names is None:
                         continue
-                    try:
-                        # isfile(), same as the indexed path's check: a
-                        # folder named like "DWG-A.pdf" must not be linked in
-                        # place of a real PDF (CodeRabbit, PR #360).
-                        pdf_name = next(
-                            (name for name in os.listdir(job_match['path'])
-                             if term_lower in name.lower() and name.lower().endswith('.pdf')
-                             and os.path.isfile(os.path.join(job_match['path'], name))),
-                            None,
-                        )
-                    except OSError:
-                        continue
+                    # isfile(), same as the indexed path's check: a folder
+                    # named like "DWG-A.pdf" must not be linked in place of
+                    # a real PDF (CodeRabbit, PR #360). The file's own real
+                    # location is checked too, not just its folder's: with
+                    # link_type 'symbolic' it's a symlink into blueprint
+                    # storage, which may be a root since removed from
+                    # Settings (CodeRabbit, PR #363).
+                    pdf_name = next(
+                        (name for name in names
+                         if term_lower in name.lower() and name.lower().endswith('.pdf')
+                         and os.path.isfile(os.path.join(job_dir, name))
+                         and _path_is_under(os.path.join(job_dir, name), link_roots)),
+                        None,
+                    )
                     if pdf_name:
                         try:
-                            results[i] = Path(os.path.join(job_match['path'], pdf_name)).as_uri()
+                            results[i] = Path(os.path.join(job_dir, pdf_name)).as_uri()
                         except ValueError:
                             pass
                         break
@@ -1996,7 +2112,7 @@ class ReportingModule(BaseModule):
         for i in range(row_count):
             if results[i] is not None:
                 continue
-            path = _indexed_path(i) if terms[i] else None
+            path = indexed[i]
             if path is None:
                 continue
             try:
@@ -2024,10 +2140,13 @@ class ReportingModule(BaseModule):
         staying current with Report Fixer's own writes (a separate process'
         plugin instance, potentially) matters more than saving one file read.
         """
-        alias_file = get_config_dir() / 'customer_aliases.json'
-        if not alias_file.exists():
-            return {}
         try:
+            # get_config_dir() creates the folder, so it can fail too (e.g.
+            # a file where the folder should be) -- inside the handler, so
+            # that falls back to no aliases as well (CodeRabbit, PR #360).
+            alias_file = get_config_dir() / 'customer_aliases.json'
+            if not alias_file.exists():
+                return {}
             with open(alias_file, 'r', encoding='utf-8') as f:
                 aliases = json.load(f)
         except (OSError, ValueError) as exc:
@@ -2042,6 +2161,20 @@ class ReportingModule(BaseModule):
         # customer falls through to folder matching instead of crashing
         # _customer_reports_dir() on alias_target.strip().
         return {key: value for key, value in aliases.items() if isinstance(value, str)}
+
+    def _configured_roots(self) -> Tuple[List[str], List[str]]:
+        """(customer-files roots, blueprint roots) currently in Settings,
+        standard and ITAR, real-pathed and normcased for _path_is_under().
+        """
+        cf_roots: List[str] = []
+        bp_roots: List[str] = []
+        for is_itar in (False, True):
+            bp_dir, cf_dir = self.app_context.get_directories(is_itar)
+            if cf_dir:
+                cf_roots.append(os.path.normcase(os.path.realpath(cf_dir)))
+            if bp_dir:
+                bp_roots.append(os.path.normcase(os.path.realpath(bp_dir)))
+        return cf_roots, bp_roots
 
     def _customer_folder_entries(self) -> List[Tuple[str, str]]:
         """(folder_name, cf_dir) for every customer folder directly under
@@ -2098,7 +2231,7 @@ class ReportingModule(BaseModule):
             return found
         return []
 
-    def _index_customer_names(self, customers: List[str]) -> List[str]:
+    def _index_customer_names(self, customers: List[str], aliases: Optional[Dict[str, str]] = None) -> List[str]:
         """Per row, the customer folder name the search index files that
         row's JobBOSS customer value under -- the confirmed folder from
         _customer_folder_candidates() (alias, exact, or unique
@@ -2106,10 +2239,11 @@ class ReportingModule(BaseModule):
         The index stores real folder names (jobs.customer/bp_files.customer)
         and compares them exactly, so a raw value like "FABCO SYS" would
         never match "Fabco Systems LLC" (CodeRabbit, PR #360). Resolved
-        once per distinct value.
+        once per distinct value. Pass aliases if already loaded.
         """
         entries = self._customer_folder_entries()
-        aliases = self._load_customer_aliases()
+        if aliases is None:
+            aliases = self._load_customer_aliases()
         resolved: Dict[str, str] = {}
         names = []
         for raw in customers:
@@ -2121,7 +2255,11 @@ class ReportingModule(BaseModule):
         return names
 
     def _customer_reports_dir(self, customer: str) -> Optional[str]:
-        """The customer's own "Reports" subfolder under customer_files_dir
+        """The path half of _ensure_customer_reports_dir()."""
+        return self._ensure_customer_reports_dir(customer)[0]
+
+    def _ensure_customer_reports_dir(self, customer: str) -> Tuple[Optional[str], bool]:
+        """(path, created) for the customer's own "Reports" subfolder under customer_files_dir
         (or itar_customer_files_dir), for defaulting a customer-facing
         export's save location.
 
@@ -2130,7 +2268,9 @@ class ReportingModule(BaseModule):
         just to hang a Reports subfolder off it. The Reports subfolder
         itself IS created on demand when missing -- the point of this
         default is that the user never has to create it by hand first.
-        Returns None (callers then fall back to Qt's own remembered
+        created is True only when this call made it, so export_report() can
+        remove it again if the export doesn't end up writing into it.
+        Returns (None, False) (callers then fall back to Qt's own remembered
         last-used directory) if no matching customer folder is found in
         either base dir, or if creating the Reports subfolder fails.
 
@@ -2165,18 +2305,24 @@ class ReportingModule(BaseModule):
             # ITAR root (CodeRabbit, PR #360). A report row carries no ITAR
             # flag to choose between them, and listing order must not
             # choose either, so leave the Save dialog at its normal location.
-            return None
+            return None, False
         match, match_cf_dir = candidates[0]
 
         reports_dir = os.path.join(match_cf_dir, match, 'Reports')
+        if os.path.isdir(reports_dir):
+            return reports_dir, False
         try:
-            os.makedirs(reports_dir, exist_ok=True)
+            os.makedirs(reports_dir)
+        except FileExistsError:
+            # Made by someone else in the meantime -- or a file in the way,
+            # which the Save dialog can't open either.
+            return (reports_dir, False) if os.path.isdir(reports_dir) else (None, False)
         except OSError as exc:
             self.log_message(
                 f"Reporting: couldn't create Reports folder for {customer} ({type(exc).__name__})"
             )
-            return None
-        return reports_dir
+            return None, False
+        return reports_dir, True
 
     def cleanup(self):
         """Cleanup resources.
