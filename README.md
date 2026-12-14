@@ -112,7 +112,7 @@ pip install -r requirements.txt
 ```bash
 pip install pywin32            # Windows — enables Outlook/O365 drag-and-drop
 pip install pymupdf            # All platforms — enables PDF preview in file lists
-pip install pandas openpyxl    # enables Report Fixer plugin (if installed)
+pip install openpyxl           # enables the Reports feature's xlsx export
 ```
 
 Run from source:
@@ -376,9 +376,6 @@ JobDocs uses a plugin-based architecture:
 4. **Search** — Advanced job search with column sorting and folder tree
 5. **Import Blueprints** — Import blueprints to customer folders
 6. **History** — View recent job history
-
-### Plugins
-- **Report Fixer** — Transforms Excel job reports to match a template layout (separate plugin, install via **File → Install Plugin**)
 
 ### Experimental Features
 - **Reports (Beta)** — Queries a JobBOSS SQL Server directly (read-only) for Job Report, Job Statistics, Jobs by Customer, Jobs by Date Range, Recent Jobs, Top Customers, and Employee Efficiency (Detail and Summary) reports. Enable via Settings → Advanced Settings → "Enable experimental features (Reporting)", then configure the DB connection in the same section. See [modules/reporting/README.md](modules/reporting/README.md) for setup (SQL login, grants) and known gaps.
