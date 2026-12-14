@@ -63,3 +63,25 @@ def test_average_columns_only_set_alongside_uses_department_tabs():
                 f"{name}: average_columns is set but uses_department_tabs=False -- "
                 "it's never read by _export_xlsx() in that case"
             )
+
+
+def test_job_number_column_when_set_is_in_columns():
+    for name, report in REPORTS.items():
+        if report.job_number_column is not None:
+            assert report.job_number_column in report.columns, (
+                f"{name}: job_number_column {report.job_number_column!r} not in columns"
+            )
+
+
+def test_drawing_column_when_set_is_in_columns():
+    for name, report in REPORTS.items():
+        if report.drawing_column is not None:
+            assert report.drawing_column in report.columns, (
+                f"{name}: drawing_column {report.drawing_column!r} not in columns"
+            )
+
+
+def test_customer_facing_hidden_columns_is_a_subset_of_columns():
+    for name, report in REPORTS.items():
+        unknown = set(report.customer_facing_hidden_columns) - set(report.columns)
+        assert not unknown, f"{name}: customer_facing_hidden_columns {unknown} not in columns"

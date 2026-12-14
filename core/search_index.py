@@ -6,6 +6,7 @@ reads during background writes. Incremental updates only re-index directories
 whose mtime has changed since the last run.
 """
 
+import json
 import logging
 import os
 import re
@@ -14,7 +15,7 @@ import time
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 from shared.utils import is_reparse_point
 
@@ -161,6 +162,16 @@ PRAGMA user_version = 5;
 COMMIT;
 """
 
+# _parse_job_folder() now keeps a sub-job suffix ('27173H_Bracket' -> '27173H',
+# was '27173'). Job rows indexed before that still hold the truncated number,
+# so force a cf re-index to re-parse them. bp rows don't use the parser.
+_MIGRATION_V6 = """
+BEGIN;
+DELETE FROM indexed_dirs WHERE kind = 'cf';
+PRAGMA user_version = 6;
+COMMIT;
+"""
+
 _MAX_RESULTS = 500
 
 
@@ -198,17 +209,26 @@ def _like_prefix(path: str) -> str:
     return path.replace('!', '!!').replace('%', '!%').replace('_', '!_') + os.sep + '%'
 
 
+# A job folder's leading job number: the digit run, plus a one- or two-letter
+# sub-job suffix (JobBOSS's "27173H") only when a separator or the end of the
+# name follows it -- so "27173H_Bracket" keeps its suffix, while a free-form
+# "12345Bracket" (no separator) still parses as 12345 + "Bracket".
+_JOB_FOLDER_NUMBER_RE = re.compile(r'^\d+(?:[A-Za-z]{1,2}(?=$|[_\- ]))?')
+
+
 def _parse_job_folder(dir_name: str) -> Tuple[str, str, List[str]]:
     """Extract (job_number, description, drawings) from a folder name.
 
     Handles underscore-separated names (12345_Desc_DWG-A) and free-form names
     that start with a job number but use spaces, dashes, or no separator
-    (e.g. '12345 Bracket Assembly', '12345-Shaft').
+    (e.g. '12345 Bracket Assembly', '12345-Shaft'). A sub-job's letter
+    suffix stays part of the job number ('27173H_Bracket' -> '27173H'), so
+    it can match JobBOSS's own Job value (CodeRabbit, PR #360).
     """
-    m = re.match(r'^(\d+)', dir_name)
+    m = _JOB_FOLDER_NUMBER_RE.match(dir_name)
     if not m:
         return '', dir_name, []
-    job_number = m.group(1)
+    job_number = m.group(0)
     remainder = dir_name[m.end():].lstrip('_- ')
 
     if not remainder:
@@ -259,7 +279,7 @@ class SearchIndex:
 
     def _migrate(self, conn: sqlite3.Connection) -> None:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
-        if version >= 5:
+        if version >= 6:
             return
         if version < 1:
             row = conn.execute(
@@ -300,6 +320,9 @@ class SearchIndex:
             # fully-corrected discovery logic too.
             logger.info("search_index: migrating schema to v5 (normalized paths, force re-index)")
             conn.executescript(_MIGRATION_V5)
+        if version < 6:
+            logger.info("search_index: migrating schema to v6 (sub-job suffixes, force cf re-index)")
+            conn.executescript(_MIGRATION_V6)
 
     def _dir_mtime(self, path: str) -> float:
         try:
@@ -948,6 +971,168 @@ class SearchIndex:
         display_customer = f"[ITAR] {row['customer']}" if prefix == 'ITAR' else row['customer']
         return {'customer': display_customer, 'path': row['path']}
 
+    def find_jobs_by_numbers(self, terms: List[Tuple[str, str]]) -> Dict[Tuple[str, str], Dict]:
+        """Resolve many (customer, job_number) pairs to job folders at once
+        (e.g. one Reports-tab export) without opening a separate connection
+        per row. Returns a dict keyed by the exact pair given (case
+        preserved) to {'customer', 'path'} for every pair a folder was found
+        for; a pair with no match is simply absent, same "confirmed no
+        match" semantics as find_job_by_number()'s None return.
+
+        Each pair is scoped to its own customer folder name (CodeRabbit, PR
+        #360), the same way find_blueprint_pdfs() scopes drawings: an
+        unscoped "newest folder with this number" could pick a different
+        customer's folder that happens to start with the same digits. Pass
+        '' for customer to look up unscoped; that refuses a number whose
+        matches span more than one customer instead of letting mtime pick
+        one (same rule as _pick_unambiguous_blueprint_row()). Matches under
+        the same customer name in both roots (standard and ITAR) are refused
+        the same way (CodeRabbit, PR #360).
+
+        'paths' lists every matching folder, newest first, all under that one
+        customer and root: the index can lag a folder deleted since, so a
+        caller that checks the disk tries the next one before giving up
+        (CodeRabbit, PR #360). 'path' is paths[0].
+        """
+        unique = sorted({(c or '', jn) for c, jn in terms if jn})
+        if not unique:
+            return {}
+        results: Dict[Tuple[str, str], Dict] = {}
+        with closing(self._connect(timeout=5.0)) as conn:
+            for customer, job_number in unique:
+                query = "SELECT * FROM jobs WHERE job_number = ? COLLATE NOCASE"
+                params: list = [job_number]
+                if customer:
+                    query += " AND customer = ? COLLATE NOCASE"
+                    params.append(customer)
+                query += " ORDER BY mtime DESC"
+                rows = conn.execute(query, params).fetchall()
+                if not rows or len({(row['customer'].casefold(), row['prefix']) for row in rows}) > 1:
+                    continue
+                row = rows[0]
+                display_customer = f"[ITAR] {row['customer']}" if row['prefix'] == 'ITAR' else row['customer']
+                results[(customer, job_number)] = {
+                    'customer': display_customer,
+                    'path': row['path'],
+                    'paths': [r['path'] for r in rows],
+                }
+        return results
+
+    @staticmethod
+    def _pick_unambiguous_blueprint_row(rows: list):
+        """Given every bp_files row matching one drawing's LIKE query
+        (already ORDER BY mtime DESC), return the most recent one -- unless
+        two or more of them belong to DIFFERENT customers, in which case
+        return None rather than guess.
+
+        A drawing-number substring is free-form (see find_blueprint_pdf()'s
+        own docstring) and matched with no customer scoping at all, so two
+        unrelated customers' blueprint folders can coincidentally both
+        contain a file matching the same substring (confirmed finding,
+        CodeRabbit review on PR #357: "Acme and Beta both have DWG-A.pdf"
+        picked whichever had the later mtime, regardless of which
+        customer's Job Report row was actually asking). Multiple matches
+        under the SAME customer (e.g. "DWG-A rev1.pdf"/"DWG-A rev2.pdf")
+        still resolve fine via most-recent-mtime; only a genuine
+        between-customer coincidence now refuses to link rather than risk
+        opening a different customer's file. The same customer name under
+        both blueprint roots (standard and ITAR) is refused too (CodeRabbit,
+        PR #360): mtime must not choose between roots either.
+        """
+        if not rows:
+            return None
+        if len({(row['customer'], row['prefix']) for row in rows}) > 1:
+            return None
+        return rows[0]
+
+    def find_blueprint_pdf(self, drawing: str, customer: str = '') -> Optional[Dict]:
+        """Return the most recently indexed blueprint PDF whose filename
+        contains `drawing` as a case-insensitive substring, or None if
+        there's confirmed no match (including an ambiguous between-customer
+        match -- see _pick_unambiguous_blueprint_row()).
+
+        Same "drawing number somewhere in the filename" convention
+        modules/job/module.py's own pre-existing-drawing matcher already
+        uses when linking a dropped/pre-existing blueprint into a new job
+        (`if drawing_lower in bp_name and bp_name.endswith('.pdf')`) --
+        there's no drawing-number-based naming/folder convention enforced
+        anywhere, so a substring match against the free-form filename is
+        the only thing to go on. Unlike search_bp() (generic substring
+        search across every blueprint file, returning only a containing
+        directory), this is scoped to PDFs specifically and returns the
+        actual file path -- filename isn't part of search_bp()'s own return
+        shape, only dir_path.
+
+        customer, when given, scopes the query itself to that customer's own
+        indexed blueprints (CodeRabbit follow-up, PR #357, discussion_r4894150639):
+        _pick_unambiguous_blueprint_row() only refuses a match when the
+        candidate rows span MORE than one distinct customer -- it has no way
+        to know the match belongs to the WRONG single customer when only one
+        customer's blueprints happen to match the substring at all (e.g.
+        Acme's own PDF isn't indexed yet/exists only in its job folder, but
+        Beta's happens to match the same drawing substring -- there's only
+        one customer among the rows, so the ambiguity check never triggers,
+        and Beta's PDF gets silently attributed to Acme's row). Scoping the
+        WHERE clause to the caller's own customer closes that gap directly,
+        rather than trying to detect it after the fact. Root (standard vs.
+        ITAR) is deliberately NOT scoped here -- the caller (Job Report) has
+        no ITAR flag on its own rows to pass down; see the caller's own
+        docstring.
+        """
+        if not drawing:
+            return None
+        escaped = _escape_like(drawing)
+        like = f'%{escaped}%'
+        query = ("SELECT * FROM bp_files WHERE filename LIKE ? ESCAPE '\\' COLLATE NOCASE"
+                 " AND filename LIKE '%.pdf' ESCAPE '\\' COLLATE NOCASE")
+        params: list = [like]
+        if customer:
+            query += " AND customer = ? COLLATE NOCASE"
+            params.append(customer)
+        query += " ORDER BY mtime DESC"
+        with closing(self._connect(timeout=5.0)) as conn:
+            rows = conn.execute(query, params).fetchall()
+        row = self._pick_unambiguous_blueprint_row(rows)
+        if row is None:
+            return None
+        return {'path': os.path.join(row['dir_path'], row['filename'])}
+
+    def find_blueprint_pdfs(self, terms: List[Tuple[str, str]]) -> Dict[Tuple[str, str], Dict]:
+        """Batched form of find_blueprint_pdf() for resolving many
+        (customer, drawing) pairs at once without opening a separate
+        connection per row, same reasoning as find_jobs_by_numbers(). Each
+        pair is scoped to its own customer independently -- same reasoning
+        as find_blueprint_pdf()'s own customer parameter. Pass '' for
+        customer to look up unscoped (matches the old behavior for that
+        pair only). Returns a dict keyed by the exact (customer, drawing)
+        pair given (case preserved) to {'path', 'paths'} for every pair a
+        PDF was found for; a pair with no match (including an ambiguous
+        between-customer or between-root match) is simply absent. 'paths'
+        lists every match, newest first, so a caller that finds the newest
+        deleted since indexing can try the next (CodeRabbit, PR #360).
+        """
+        unique = sorted({(c or '', d) for c, d in terms if d})
+        if not unique:
+            return {}
+        results: Dict[Tuple[str, str], Dict] = {}
+        with closing(self._connect(timeout=5.0)) as conn:
+            for customer, drawing in unique:
+                escaped = _escape_like(drawing)
+                like = f'%{escaped}%'
+                query = ("SELECT * FROM bp_files WHERE filename LIKE ? ESCAPE '\\' COLLATE NOCASE"
+                         " AND filename LIKE '%.pdf' ESCAPE '\\' COLLATE NOCASE")
+                params: list = [like]
+                if customer:
+                    query += " AND customer = ? COLLATE NOCASE"
+                    params.append(customer)
+                query += " ORDER BY mtime DESC"
+                rows = conn.execute(query, params).fetchall()
+                row = self._pick_unambiguous_blueprint_row(rows)
+                if row is not None:
+                    paths = [os.path.join(r['dir_path'], r['filename']) for r in rows]
+                    results[(customer, drawing)] = {'path': paths[0], 'paths': paths}
+        return results
+
     def search_jobs(
         self,
         term: str,
@@ -955,8 +1140,18 @@ class SearchIndex:
         search_job: bool = True,
         search_desc: bool = True,
         search_drawing: bool = True,
+        job_numbers: Optional[Iterable[str]] = None,
     ) -> List[Dict]:
-        """Search jobs table; returns up to _MAX_RESULTS results ordered by mtime."""
+        """Search jobs table; returns up to _MAX_RESULTS results ordered by mtime.
+
+        job_numbers, when given (the Search tab's Active Jobs Only set,
+        uppercased), restricts matches to those job numbers inside the
+        query itself, before LIMIT -- so the newest _MAX_RESULTS *eligible*
+        jobs come back. Filtering afterwards could leave nothing when the
+        limit was filled by newer jobs that aren't eligible (CodeRabbit,
+        PR #360). json_each() keeps the whole set as one bound parameter,
+        however many job numbers it holds.
+        """
         escaped = _escape_like(term)
         like = f'%{escaped}%'
         conditions, params = [], []
@@ -974,9 +1169,13 @@ class SearchIndex:
             params.append(like)
         if not conditions:
             return []
+        job_number_filter = ''
+        if job_numbers is not None:
+            job_number_filter = "AND UPPER(TRIM(job_number)) IN (SELECT value FROM json_each(?)) "
+            params.append(json.dumps(sorted(job_numbers)))
 
         sql = (
-            f"SELECT * FROM jobs WHERE ({' OR '.join(conditions)}) "  # nosec B608  # noqa: S608
+            f"SELECT * FROM jobs WHERE ({' OR '.join(conditions)}) {job_number_filter}"  # nosec B608  # noqa: S608
             f"ORDER BY mtime DESC LIMIT {_MAX_RESULTS}"
         )
         with closing(self._connect(timeout=5.0)) as conn:

@@ -19,22 +19,28 @@ JobBOSS's own report source (Rework_Time=0, and Run Qty forced to 0 when
 Run Act Hrs is 0).
 """
 
+import re
+
+import pytest
+
 from modules.reporting.reports import REPORT_TYPES
 from modules.reporting.reports.employee_efficiency import (
     EMPLOYEE_EFFICIENCY_DETAIL, EMPLOYEE_EFFICIENCY_SUMMARY,
     _EMPLOYEE_EFFICIENCY_DETAIL_QUERY, _EMPLOYEE_EFFICIENCY_SUMMARY_QUERY, _INDIRECT_TOTALS_CTE, _OP_TOTALS_CTE,
-    _rows_from_detail, _rows_from_summary,
+    _RUN_ADJ_HRS_CASE, _SETUP_ADJ_HRS_CASE, _rows_from_detail, _rows_from_summary,
 )
 
-# Both raw query strings hold {op_totals}/{indirect_totals}/{employee_clause}
-# placeholders (see module docstring on why .format(), not string
-# concatenation) -- format them once here with a harmless employee_clause so
-# every other test below can just substring-match the real, fully-assembled
-# SQL.
+# Both raw query strings hold {op_totals}/{indirect_totals}/{employee_clause}/
+# {setup_adj_hrs}/{run_adj_hrs} placeholders (see module docstring on why
+# .format(), not string concatenation) -- format them once here with a
+# harmless employee_clause so every other test below can just substring-match
+# the real, fully-assembled SQL.
 _DETAIL_SQL = _EMPLOYEE_EFFICIENCY_DETAIL_QUERY.format(
-    op_totals=_OP_TOTALS_CTE, indirect_totals=_INDIRECT_TOTALS_CTE, employee_clause="1=1")
+    op_totals=_OP_TOTALS_CTE, indirect_totals=_INDIRECT_TOTALS_CTE, employee_clause="1=1",
+    setup_adj_hrs=_SETUP_ADJ_HRS_CASE, run_adj_hrs=_RUN_ADJ_HRS_CASE)
 _SUMMARY_SQL = _EMPLOYEE_EFFICIENCY_SUMMARY_QUERY.format(
-    op_totals=_OP_TOTALS_CTE, indirect_totals=_INDIRECT_TOTALS_CTE, employee_clause="1=1")
+    op_totals=_OP_TOTALS_CTE, indirect_totals=_INDIRECT_TOTALS_CTE, employee_clause="1=1",
+    setup_adj_hrs=_SETUP_ADJ_HRS_CASE, run_adj_hrs=_RUN_ADJ_HRS_CASE)
 
 
 def test_both_types_are_registered():
@@ -338,6 +344,139 @@ def test_summary_formats_populated_row():
         'run_adj_hrs': '8.00', 'run_pct_eff': '80.0',  # 8.0 / 10.0 * 100
         'pct_indirect': '5.5',
     }]
+
+
+def test_run_adj_hrs_implements_the_real_equal_split_branch():
+    # Regression guard for the real Crystal formula (module docstring,
+    # "UPDATE"): a per-part Run_Method, multi-piece (Make_Quantity != 1)
+    # operation computes Run Adj Hrs as Est_Run_Hrs / Run_EmpCount for a
+    # completed operation -- not always the old flat proportional-share
+    # formula. Make_Quantity = 1 and Run_Method = 'FixedHrs' must each still
+    # take the hours-proportional branch (never equal-split).
+    for sql in (_DETAIL_SQL, _SUMMARY_SQL):
+        assert "op.Make_Quantity = 1" in sql
+        assert "op.Run_Method = 'FixedHrs'" in sql
+        assert "op.Run_Est_Hrs / ot.Run_EmpCount" in sql
+    assert ("COUNT(DISTINCT CASE WHEN jot.Act_Run_Hrs > 0 THEN jot.Employee END) AS Run_EmpCount"
+            in _OP_TOTALS_CTE)
+
+
+_EQUAL_SPLIT_EXCEPTION_GUARDS = (
+    {"op.Make_Quantity = 1"},
+    {"op.Run_Method = 'FixedHrs'"},
+    {"op.Status = 'C'", "ot.Total_Run_Qty = 0"},
+)
+
+
+def _is_exception_guard(condition):
+    """True if condition contains every predicate of one documented
+    exception as a whole AND-ed term, plus only more AND-ed terms. Whole
+    terms, not a prefix (CodeRabbit, PR #360): "op.Make_Quantity = 10"
+    starts with "op.Make_Quantity = 1" but is a different condition. Any OR
+    could widen the guard, so none is accepted. SQL keywords are
+    case-insensitive, so "or" and "and" count too (CodeRabbit, PR #363).
+    """
+    if re.search(r'\bOR\b', condition, re.IGNORECASE):
+        return False
+    terms = {' '.join(term.split()) for term in re.split(r'\bAND\b', condition, flags=re.IGNORECASE)}
+    return any(guard <= terms for guard in _EQUAL_SPLIT_EXCEPTION_GUARDS)
+
+
+def _equal_split_is_only_preceded_by_exception_guards(case_sql):
+    """True if every WHEN ahead of the first equal-split branch is one of
+    the documented exceptions -- Make_Quantity = 1, FixedHrs, or the
+    completed-with-nothing-run guard -- or a narrower AND of one. Any other
+    condition up there could take the row first and make the equal split
+    unreachable. WHEN and THEN are matched in any case, or a lowercase
+    "when" could hide a branch inside the clause before it.
+    """
+    clauses = re.split(r'\bWHEN\b', case_sql, flags=re.IGNORECASE)[1:]
+    equal_split = next(i for i, c in enumerate(clauses) if "THEN op.Run_Est_Hrs / ot.Run_EmpCount" in c)
+    conditions = [re.split(r'\bTHEN\b', clause, maxsplit=1, flags=re.IGNORECASE)[0].strip()
+                  for clause in clauses[:equal_split]]
+    return all(_is_exception_guard(condition) for condition in conditions)
+
+
+def test_run_adj_hrs_equal_split_branch_is_not_shadowed():
+    # CodeRabbit, PR #360: the substring checks above still pass if a new
+    # unconditional proportional WHEN lands ahead of the equal split
+    # (branch order is first-match-wins -- see _RUN_ADJ_HRS_CASE's comment).
+    assert _equal_split_is_only_preceded_by_exception_guards(_RUN_ADJ_HRS_CASE)
+
+    shadowing = _RUN_ADJ_HRS_CASE.replace(
+        "WHEN op.Status = 'C' AND ot.Total_Run_Qty = 0",
+        "WHEN op.Status = 'C'\n             THEN op.Run_Est_Hrs * op.Run_Act_Hrs / ot.Total_Run_Act_Hrs\n"
+        "        WHEN op.Status = 'C' AND ot.Total_Run_Qty = 0",
+        1,
+    )
+    assert shadowing != _RUN_ADJ_HRS_CASE
+    assert not _equal_split_is_only_preceded_by_exception_guards(shadowing)
+
+
+@pytest.mark.parametrize('look_alike', [
+    "op.Make_Quantity = 10",                      # starts with "op.Make_Quantity = 1"
+    "op.Run_Method = 'FixedHrs' OR op.Status = 'C'",  # an OR widens the guard
+    "op.Status = 'C' AND ot.Total_Run_Qty = 0.5",  # starts with the third guard
+    "op.Make_Quantity = 1 AND op.Status = 'C' or op.Status = 'C'",  # lowercase OR widens it
+    "op.Make_Quantity = 1 THEN op.Run_Act_Hrs when op.Status = 'C'",  # lowercase WHEN hides a branch
+])
+def test_run_adj_hrs_shadowing_check_rejects_look_alike_guards(look_alike):
+    # CodeRabbit, PR #360: a prefix match accepted "op.Make_Quantity = 10"
+    # as the Make_Quantity = 1 exception, which would let a branch above
+    # the equal split take ten-piece operations.
+    shadowing = _RUN_ADJ_HRS_CASE.replace(
+        "WHEN op.Status = 'C' AND ot.Total_Run_Qty = 0\n",
+        f"WHEN {look_alike}\n             THEN op.Run_Est_Hrs * op.Run_Act_Hrs / ot.Total_Run_Act_Hrs\n"
+        "        WHEN op.Status = 'C' AND ot.Total_Run_Qty = 0\n",
+        1,
+    )
+    assert shadowing != _RUN_ADJ_HRS_CASE
+    assert not _equal_split_is_only_preceded_by_exception_guards(shadowing)
+
+
+def test_run_adj_hrs_shadowing_check_accepts_a_lowercase_and_guard():
+    # A narrower AND of a documented exception is allowed above the equal
+    # split in any keyword case (CodeRabbit, PR #363).
+    narrower = _RUN_ADJ_HRS_CASE.replace(
+        "WHEN op.Status = 'C' AND ot.Total_Run_Qty = 0\n",
+        "WHEN op.Status = 'C' and ot.Total_Run_Qty = 0 and op.Run_Act_Hrs > 0\n"
+        "             THEN 0\n"
+        "        WHEN op.Status = 'C' AND ot.Total_Run_Qty = 0\n",
+        1,
+    )
+    assert narrower != _RUN_ADJ_HRS_CASE
+    assert _equal_split_is_only_preceded_by_exception_guards(narrower)
+
+
+def test_run_empcount_counts_run_contributors_not_every_contributor():
+    # Regression guard for the Job 16865 counterexample in the module
+    # docstring: Run_EmpCount must count employees with real Run hours in
+    # the operation/date range, not everyone who logged any time on it --
+    # an employee who only logged Setup time must not inflate it.
+    assert "WHEN jot.Act_Run_Hrs > 0 THEN jot.Employee" in _OP_TOTALS_CTE
+
+
+def test_detail_left_joins_job_for_indirect_placeholder_rows():
+    # Regression guard: Detail includes Indirect "job" rows (the month-
+    # standing-in-for-Job convention, e.g. Job='2026-OCT') which have no
+    # matching row in the real Job table -- a plain JOIN would silently drop
+    # them from Detail entirely, the same failure mode op_totals' LEFT JOIN
+    # already guards against.
+    op_detail_start = _EMPLOYEE_EFFICIENCY_DETAIL_QUERY.index("op_detail AS (")
+    op_detail_end = _EMPLOYEE_EFFICIENCY_DETAIL_QUERY.index(")\nSELECT op.Employee")
+    op_detail_block = _EMPLOYEE_EFFICIENCY_DETAIL_QUERY[op_detail_start:op_detail_end]
+    assert "LEFT JOIN Job j ON j.Job = jo.Job" in op_detail_block
+
+
+def test_summary_inner_joins_job_since_indirect_already_excluded():
+    # Unlike Detail, Summary's op_rollup already excludes Indirect via its
+    # Work_Center join, so every surviving row has a genuine Job -- a plain
+    # JOIN (not LEFT) is correct and intentional here.
+    op_rollup_start = _EMPLOYEE_EFFICIENCY_SUMMARY_QUERY.index("op_rollup AS (")
+    op_rollup_end = _EMPLOYEE_EFFICIENCY_SUMMARY_QUERY.index("op_scored AS (")
+    op_rollup_block = _EMPLOYEE_EFFICIENCY_SUMMARY_QUERY[op_rollup_start:op_rollup_end]
+    assert "JOIN Job j ON j.Job = jo.Job" in op_rollup_block
+    assert "LEFT JOIN Job" not in op_rollup_block
 
 
 def test_summary_handles_zero_hours_without_crashing():
