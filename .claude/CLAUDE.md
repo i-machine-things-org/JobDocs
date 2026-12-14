@@ -112,12 +112,9 @@ fix release without a local build test first.
 
 ---
 
-## Rule 3b: Report Fixer Is a Plugin — Not In This Repo
+## Rule 3b: Report Fixer Is Retired — Superseded By `modules/reporting/`
 
-Report Fixer is a standalone plugin maintained at `H:\Jobdocs\jobdocs-report-fixer`. It is loaded at runtime from the `plugins/` directory alongside the installed executable.
-
-- Do **not** add Report Fixer code to this repo (`modules/`, `psm_modules/`, or anywhere else).
-- `modules/reporting/` in this repo is a lightweight stub for experimental use only — it is not Report Fixer.
+Report Fixer was a standalone plugin (`i-machine-things-org/jobdocs-reports`, loaded at runtime from the `plugins/` directory). It has been archived: `modules/reporting/` in this repo grew into the real reporting feature and now covers what Report Fixer did. Do not reintroduce a separate Report Fixer plugin, and do not treat `modules/reporting/` as a stub — it is the actively developed Reports feature, currently gated behind the experimental-features setting (see its `is_experimental()`).
 
 ---
 
