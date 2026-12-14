@@ -1740,6 +1740,29 @@ class ReportingModule(BaseModule):
         # the same path can't hide the failure.
         if printer.printerState() == QPrinter.PrinterState.Error:
             raise OSError(f"Couldn't write the PDF to {file_path}")
+        # The printer's state alone doesn't catch every write failure: Qt's
+        # PDF engine closes the destination and reports Idle, not Error,
+        # even when the write stopped partway through -- e.g. the disk
+        # filled up mid-print (CodeRabbit, PR #360 promotion review). The
+        # trailer and the %%EOF marker are the last bytes a complete PDF
+        # writes, so their absence means the file is truncated.
+        if not self._pdf_is_complete(file_path):
+            raise OSError(f"The PDF at {file_path} wasn't fully written")
+
+    @staticmethod
+    def _pdf_is_complete(file_path: str) -> bool:
+        """True if file_path ends with a PDF's closing %%EOF marker. Checked
+        after every PDF print (see _export_pdf()) -- a disk that fills up
+        mid-write leaves a file with no trailer, since that's written last.
+        """
+        try:
+            size = os.path.getsize(file_path)
+            with open(file_path, 'rb') as f:
+                f.seek(max(0, size - 32))
+                tail = f.read()
+        except OSError:
+            return False
+        return size > 0 and b'%%EOF' in tail
 
     def _export_xlsx(self, file_path: str):
         from openpyxl import Workbook
