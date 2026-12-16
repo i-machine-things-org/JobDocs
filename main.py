@@ -725,10 +725,16 @@ class JobDocsMainWindow(QMainWindow):
         # Load modules
         self.load_modules()
 
-        # Setup menu (read-only installs hide the menu bar entirely — there's
-        # nothing behind it to reach: Settings, Install Plugin, other tabs)
+        # Setup menu. Read-only (Kiosk) installs hide File/Tools entirely —
+        # there's nothing behind them to reach (Settings, Install Plugin,
+        # folder naming/index tools all require write access) — but still
+        # get a Help menu, minus Run Setup Wizard (Kiosk never ships the
+        # OOBE wizard module at all; see _apply_kiosk_dirs_override's
+        # docstring).
         if not self.readonly_mode:
             self.setup_menu()
+        else:
+            self.setup_kiosk_help_menu()
 
         # Apply UI style
         self.apply_ui_style()
@@ -1153,11 +1159,32 @@ class JobDocsMainWindow(QMainWindow):
                 rebuild_index_action.triggered.connect(  # pyright: ignore[reportOptionalMemberAccess]
                     self._run_rebuild_search_index)
 
-        # Help menu
+        self._build_help_menu(menubar, include_setup_wizard=True)
+
+    def setup_kiosk_help_menu(self):
+        """Add just the Help menu for a read-only (Kiosk) install.
+
+        Kiosk has no File/Tools menu (both tied to write-capable actions —
+        Settings, Install Plugin, folder naming/index tools), but Help's own
+        actions (Check for Updates, Re-enable Update Notifications, About)
+        are read-only/informational and safe to offer. Run Setup Wizard is
+        the one Help action omitted: Kiosk never ships the OOBE wizard
+        module at all (see _apply_kiosk_dirs_override's docstring), so it
+        would have nothing to launch.
+        """
+        menubar = self.menuBar()
+        menubar.setNativeMenuBar(False)  # pyright: ignore[reportOptionalMemberAccess]
+        self._build_help_menu(menubar, include_setup_wizard=False)
+
+    def _build_help_menu(self, menubar, include_setup_wizard: bool):
+        """Build the Help menu on menubar. Shared by the full menu bar
+        (setup_menu) and the Kiosk-only menu bar (setup_kiosk_help_menu)."""
         help_menu = menubar.addMenu("&Help")  # pyright: ignore[reportOptionalMemberAccess]
 
-        setup_wizard_action = help_menu.addAction("&Run Setup Wizard...")  # pyright: ignore[reportOptionalMemberAccess]
-        setup_wizard_action.triggered.connect(self.run_setup_wizard)  # pyright: ignore[reportOptionalMemberAccess]
+        if include_setup_wizard:
+            setup_wizard_action = help_menu.addAction(  # pyright: ignore[reportOptionalMemberAccess]
+                "&Run Setup Wizard...")
+            setup_wizard_action.triggered.connect(self.run_setup_wizard)  # pyright: ignore[reportOptionalMemberAccess]
 
         check_updates_action = help_menu.addAction("Check for &Updates")  # pyright: ignore[reportOptionalMemberAccess]
         check_updates_action.triggered.connect(self.check_for_updates)  # pyright: ignore[reportOptionalMemberAccess]
