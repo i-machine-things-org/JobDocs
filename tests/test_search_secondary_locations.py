@@ -152,6 +152,36 @@ class TestFindSecondaryMatches:
 
         assert module._find_secondary_matches(['27173']) == []
 
+    def test_finds_matches_nested_in_subfolders(self, tmp_path):
+        """These are real-world CNC shares organized into per-job or
+        per-customer subfolders, not flat directories -- a match living
+        one or more levels deep must still be found."""
+        cam_dir = tmp_path / 'CAM Files'
+        nested = cam_dir / 'Acme' / '2026'
+        nested.mkdir(parents=True)
+        (nested / '27173_RevA.nc').write_text('x')
+        settings = {'secondary_search_locations': [{'label': 'CAM Files', 'path': str(cam_dir)}]}
+        module = _make_bare_module(_context(tmp_path, settings))
+
+        matches = module._find_secondary_matches(['27173'])
+
+        assert matches == [('CAM Files', str(nested / '27173_RevA.nc'))]
+
+    def test_newest_wins_across_different_subfolder_depths(self, tmp_path):
+        cam_dir = tmp_path / 'CAM Files'
+        shallow = cam_dir / 'Acme'
+        deep = cam_dir / 'Acme' / '2026' / 'Rev2'
+        shallow.mkdir(parents=True)
+        deep.mkdir(parents=True)
+        self._write(shallow / '27173_old.nc', 'old', age_seconds=100)
+        self._write(deep / '27173_new.nc', 'new', age_seconds=0)
+        settings = {'secondary_search_locations': [{'label': 'CAM Files', 'path': str(cam_dir)}]}
+        module = _make_bare_module(_context(tmp_path, settings))
+
+        matches = module._find_secondary_matches(['27173'])
+
+        assert matches == [('CAM Files', str(deep / '27173_new.nc'))]
+
     def test_blank_or_empty_drawings_short_circuits_without_scanning(self, tmp_path):
         cam_dir = tmp_path / 'CAM Files'
         cam_dir.mkdir()

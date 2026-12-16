@@ -1600,42 +1600,50 @@ class SearchModule(BaseModule):
 
     def _find_secondary_matches(self, drawings: List[str]) -> List[Tuple[str, str]]:
         """For each configured secondary location, find the newest file
-        whose name contains one of `drawings` as a case-insensitive
-        substring -- the same "number somewhere in the filename" convention
-        SearchIndex.find_blueprint_pdf() uses for blueprints.
+        anywhere under it (including subfolders) whose name contains one
+        of `drawings` as a case-insensitive substring -- the same "number
+        somewhere in the filename" convention SearchIndex.find_blueprint_pdf()
+        uses for blueprints.
 
-        Read-only: this is a live, shallow (non-recursive) directory scan,
-        never indexed, and the result is only ever offered for
-        viewing/printing -- never linked or copied anywhere (CODING_NOTES:
-        a filename filter over a directory listing must also check
-        isfile(); wrap directory scans in OSError handlers).
+        Recursive, not a single-level listing: these locations are
+        real-world CNC shares (e.g. CAM files/posted code organized into
+        per-job or per-customer subfolders), not flat directories -- a
+        shallow scan silently found nothing for any match living one level
+        deeper. os.walk()'s default followlinks=False means a symlink/
+        junction loop can't send this into an infinite walk.
+
+        Read-only: this is a live directory walk, never indexed, and the
+        result is only ever offered for viewing/printing -- never linked
+        or copied anywhere. onerror logs a walk failure instead of
+        silently dropping it (CODING_NOTES: os.walk needs an onerror
+        callback; wrap directory scans in OSError handlers).
         """
         needles = [d.strip().lower() for d in drawings if d.strip()]
         if not needles:
             return []
+
+        def _on_walk_error(exc: OSError) -> None:
+            logger.warning("_find_secondary_matches: walk error: %s", exc)
+
         matches = []
         for label, dir_path in self._get_secondary_locations():
             newest_path = None
             newest_mtime = -1.0
             try:
-                with os.scandir(dir_path) as entries:
-                    for entry in entries:
-                        try:
-                            if not entry.is_file():
-                                continue
-                        except OSError:
+                for root, _dirs, files in os.walk(dir_path, onerror=_on_walk_error):
+                    for name in files:
+                        if not any(needle in name.lower() for needle in needles):
                             continue
-                        if not any(needle in entry.name.lower() for needle in needles):
-                            continue
+                        full_path = os.path.join(root, name)
                         try:
-                            mtime = entry.stat().st_mtime
+                            mtime = os.path.getmtime(full_path)
                         except OSError:
                             continue
                         if mtime > newest_mtime:
                             newest_mtime = mtime
-                            newest_path = entry.path
+                            newest_path = full_path
             except OSError as exc:
-                logger.warning("_find_secondary_matches: scan failed for %s: %s", dir_path, exc)
+                logger.warning("_find_secondary_matches: walk failed for %s: %s", dir_path, exc)
                 continue
             if newest_path:
                 matches.append((label, newest_path))

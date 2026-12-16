@@ -144,6 +144,7 @@
 - **A blank scope is "unknown", not "all".** (CodeRabbit, PR #360) A blank Customer cell resolved to `""`, which the index reads as unscoped, so the row could link another customer's folder or PDF. When the report has a customer column, leave a blank-customer row unlinked.
 - **Apply a result filter before LIMIT, not after.** (CodeRabbit, PR #360) Active Jobs Only filtered search_jobs()' newest 500, so 500 newer inactive matches hid every active one. Push the filter into the WHERE (one `json_each(?)` param holds the whole set).
 - **A parser change that alters stored values needs a migration that re-runs it.** (CodeRabbit, PR #360) `_parse_job_folder()` dropped sub-job suffixes ("27173H" -> "27173"); fixing it meant a v6 migration forcing a cf re-index, or old rows keep the truncated number.
+- **Don't assume an admin-configured reference share is flat.** (user report, PR #367) `_find_secondary_matches()` shipped as a single-level `os.scandir()` over each Secondary Search Location, on no stated assumption about layout -- real CAM-files/posted-code shares turned out to be organized into per-job/per-customer subfolders, so nothing ever matched. Switched to `os.walk()` (default `followlinks=False` already prevents a symlink-loop hang). When a feature reads an arbitrary user-pointed-at folder with no enforced naming/structure convention, don't default to shallow without checking — ask, or default to recursive.
 
 ## CodeRabbit Process Nitpicks
 

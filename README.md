@@ -312,8 +312,9 @@ The **Search** tab provides powerful search capabilities:
   folders ahead of near-miss PO-naming typos so the ones most likely to need fixing stand out.
 - **Secondary Search Locations** — configure any number of extra, read-only reference folders in
   Settings (e.g. a CAM files share, a posted NC code share). When a job result is selected, the Folder
-  Contents panel also shows the newest file in each configured location whose name contains one of that
-  job's drawing/part numbers, labeled `[Location Name] filename`. These are looked up live (never
+  Contents panel also shows the newest file *anywhere under* each configured location (including
+  subfolders — these are searched recursively, not just their top level) whose name contains one of
+  that job's drawing/part numbers, labeled `[Location Name] filename`. These are looked up live (never
   indexed) and are strictly view/print only — never linked, copied, or written anywhere, regardless of
   the Link Type setting used for blueprints.
 
