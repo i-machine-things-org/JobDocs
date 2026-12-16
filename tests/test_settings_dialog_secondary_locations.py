@@ -90,13 +90,17 @@ class TestSaveSerializesSecondaryLocations:
         ]
 
     def test_save_defaults_blank_label_to_path_basename(self, qapp):
+        # Forward slash, not backslash: os.path.basename() only splits on
+        # '\\' on Windows (ntpath), not on POSIX (CI's "Tests" job runs on
+        # ubuntu-latest) -- '/' splits correctly on both (CODING_NOTES: CI
+        # / GitHub Actions, on Windows-only path literals in portable tests).
         dialog = SettingsDialog({})
-        dialog._add_secondary_location_row('', r'Z:\CNC DATA\Posted Code')
+        dialog._add_secondary_location_row('', 'Z:/CNC DATA/Posted Code')
 
         dialog.save()
 
         assert dialog.settings['secondary_search_locations'] == [
-            {'label': 'Posted Code', 'path': r'Z:\CNC DATA\Posted Code'},
+            {'label': 'Posted Code', 'path': 'Z:/CNC DATA/Posted Code'},
         ]
 
     def test_save_round_trips_existing_settings_unchanged(self, qapp):
