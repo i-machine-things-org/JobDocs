@@ -1182,7 +1182,8 @@ class JobDocsMainWindow(QMainWindow):
         help_menu = menubar.addMenu("&Help")  # pyright: ignore[reportOptionalMemberAccess]
 
         if include_setup_wizard:
-            setup_wizard_action = help_menu.addAction("&Run Setup Wizard...")  # pyright: ignore[reportOptionalMemberAccess]
+            setup_wizard_action = help_menu.addAction(  # pyright: ignore[reportOptionalMemberAccess]
+                "&Run Setup Wizard...")
             setup_wizard_action.triggered.connect(self.run_setup_wizard)  # pyright: ignore[reportOptionalMemberAccess]
 
         check_updates_action = help_menu.addAction("Check for &Updates")  # pyright: ignore[reportOptionalMemberAccess]
