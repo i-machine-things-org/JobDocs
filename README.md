@@ -131,6 +131,8 @@ On first launch a setup wizard walks you through configuration. You can re-run i
    - **Blueprints Directory** — central storage for all blueprint files
    - **Customer Files Directory** — where job folders will be created
    - **ITAR Directories** — optional separate directories for ITAR-controlled projects
+   - **Secondary Search Locations** — optional, any number of extra read-only reference folders
+     (e.g. CAM files, posted NC code) — see "Searching" below
 3. Choose your link type (Hard Link recommended to save disk space)
 4. Set blueprint file extensions (default: `.pdf`, `.dwg`, `.dxf`)
 5. Toggle **Skip image attachments** to filter out images when dragging emails from Outlook (enabled by default)
@@ -308,6 +310,12 @@ The **Search** tab provides powerful search capabilities:
   from Strict search results with no indication anywhere (Search All Folders' full recursive walk can
   still stumble onto them, just without flagging anything as unusual); the report groups unrecognized
   folders ahead of near-miss PO-naming typos so the ones most likely to need fixing stand out.
+- **Secondary Search Locations** — configure any number of extra, read-only reference folders in
+  Settings (e.g. a CAM files share, a posted NC code share). When a job result is selected, the Folder
+  Contents panel also shows the newest file in each configured location whose name contains one of that
+  job's drawing/part numbers, labeled `[Location Name] filename`. These are looked up live (never
+  indexed) and are strictly view/print only — never linked, copied, or written anywhere, regardless of
+  the Link Type setting used for blueprints.
 
 ## File Structure
 

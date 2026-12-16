@@ -671,6 +671,12 @@ class SearchModule(BaseModule):
     """Module for searching jobs across customer directories"""
 
     _PLACEHOLDER_ROLE = Qt.ItemDataRole.UserRole + 1
+    # Marks a folder-tree item as a secondary-location match (see
+    # _find_secondary_matches) rather than a real job-folder entry, so
+    # _show_file_context_menu() can withhold "Blueprints Path" for it --
+    # that action hard-links the file, and secondary locations are
+    # strictly read-only.
+    _SECONDARY_MATCH_ROLE = Qt.ItemDataRole.UserRole + 2
 
     def __init__(self):
         super().__init__()
@@ -1574,9 +1580,70 @@ class SearchModule(BaseModule):
                 dirs.append((prefix, d))
         return dirs
 
+    def _get_secondary_locations(self) -> List[Tuple[str, str]]:
+        """Get list of (label, path) tuples for configured secondary search
+        locations (e.g. CAM Files, Posted Code) from the
+        'secondary_search_locations' setting.
+
+        These are arbitrary, admin-configured reference folders -- unlike
+        customer/blueprint dirs there's no ITAR split to apply here, and
+        they're never indexed, linked, or copied into a job folder; see
+        _find_secondary_matches().
+        """
+        locations = []
+        for entry in self.app_context.get_setting('secondary_search_locations', []):
+            path = entry.get('path', '')
+            if path and os.path.isdir(path):
+                label = entry.get('label', '') or os.path.basename(path.rstrip('\\/'))
+                locations.append((label, path))
+        return locations
+
+    def _find_secondary_matches(self, drawings: List[str]) -> List[Tuple[str, str]]:
+        """For each configured secondary location, find the newest file
+        whose name contains one of `drawings` as a case-insensitive
+        substring -- the same "number somewhere in the filename" convention
+        SearchIndex.find_blueprint_pdf() uses for blueprints.
+
+        Read-only: this is a live, shallow (non-recursive) directory scan,
+        never indexed, and the result is only ever offered for
+        viewing/printing -- never linked or copied anywhere (CODING_NOTES:
+        a filename filter over a directory listing must also check
+        isfile(); wrap directory scans in OSError handlers).
+        """
+        needles = [d.strip().lower() for d in drawings if d.strip()]
+        if not needles:
+            return []
+        matches = []
+        for label, dir_path in self._get_secondary_locations():
+            newest_path = None
+            newest_mtime = -1.0
+            try:
+                with os.scandir(dir_path) as entries:
+                    for entry in entries:
+                        try:
+                            if not entry.is_file():
+                                continue
+                        except OSError:
+                            continue
+                        if not any(needle in entry.name.lower() for needle in needles):
+                            continue
+                        try:
+                            mtime = entry.stat().st_mtime
+                        except OSError:
+                            continue
+                        if mtime > newest_mtime:
+                            newest_mtime = mtime
+                            newest_path = entry.path
+            except OSError as exc:
+                logger.warning("_find_secondary_matches: scan failed for %s: %s", dir_path, exc)
+                continue
+            if newest_path:
+                matches.append((label, newest_path))
+        return matches
+
     def _is_within_permitted_roots(self, path: str) -> bool:
         """True if path's canonical location is under a currently non-ITAR
-        customer/blueprint root.
+        customer/blueprint root, or a configured secondary search location.
 
         Defense-in-depth for _open_item_externally(): the reparse-point
         filter in _populate_tree_level() is the primary guard against a
@@ -1594,6 +1661,7 @@ class SearchModule(BaseModule):
         real = os.path.normcase(os.path.realpath(path))
         roots = [os.path.realpath(d) for _, d in self._get_customer_files_dirs()]
         roots += [os.path.realpath(d) for _, d in self._get_blueprint_dirs()]
+        roots += [os.path.realpath(d) for _, d in self._get_secondary_locations()]
         for root in roots:
             root = os.path.normcase(root)
             try:
@@ -1705,21 +1773,34 @@ class SearchModule(BaseModule):
             self.file_preview.clear()
 
     def _on_result_selected(self, row: int):
-        """Populate folder tree when a search result row is selected"""
+        """Populate folder tree when a search result row is selected.
+
+        Secondary-location matches (see _find_secondary_matches) are merged
+        into the same tree as extra top-level entries, labeled with their
+        configured location name, rather than living in a separate panel --
+        they're still just "things found for this job", same as the job's
+        own folder contents.
+        """
         self.folder_tree.clear()
         if self.file_preview is not None:
             self.file_preview.clear()
         if row < 0 or row >= len(self.search_results):
             return
 
-        path = self.search_results[row]['path']
+        result = self.search_results[row]
+        path = result['path']
         if not os.path.exists(path):
             item = QTreeWidgetItem(["(folder not found)"])
             item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEnabled)
             self.folder_tree.addTopLevelItem(item)
-            return
+        else:
+            self._populate_tree_level(self.folder_tree.invisibleRootItem(), path)
 
-        self._populate_tree_level(self.folder_tree.invisibleRootItem(), path)
+        for label, match_path in self._find_secondary_matches(result.get('drawings', [])):
+            item = QTreeWidgetItem([f"[{label}] {os.path.basename(match_path)}"])
+            item.setData(0, Qt.ItemDataRole.UserRole, match_path)
+            item.setData(0, self._SECONDARY_MATCH_ROLE, True)
+            self.folder_tree.addTopLevelItem(item)
 
     def _populate_tree_level(self, parent_item, dir_path: str):
         """Read one level of dir_path and add children to parent_item.
@@ -1862,6 +1943,7 @@ class SearchModule(BaseModule):
 
         is_file = os.path.isfile(path)
         readonly = self.app_context.is_readonly()
+        is_secondary_match = bool(item.data(0, self._SECONDARY_MATCH_ROLE))
 
         if readonly and not is_file:
             return  # nothing this install may offer for a directory
@@ -1883,9 +1965,11 @@ class SearchModule(BaseModule):
             print_action.triggered.connect(self._print_selected_folder_files)
             # "Blueprints Path" hard-links the file into the blueprints folder
             # (and can persist a settings change) — not available on read-only
-            # (search-only) installs. See _blueprints_path_action()'s own
-            # readonly_mode guard for the defense-in-depth check.
-            if not readonly:
+            # (search-only) installs, nor on a secondary-location match: those
+            # are strictly read-only, never linked/copied anywhere (see
+            # _find_secondary_matches's docstring). See _blueprints_path_action()'s
+            # own readonly_mode guard for the defense-in-depth check.
+            if not readonly and not is_secondary_match:
                 bp_action = menu.addAction("Blueprints Path")
                 bp_action.triggered.connect(lambda: self._blueprints_path_action(path))
 

@@ -1,0 +1,335 @@
+"""Tests for Search's secondary search locations -- extra, admin-configured
+read-only reference folders (e.g. CAM Files, Posted Code) searched by a
+job's drawing/part number for the newest matching file. Covers
+_get_secondary_locations(), _find_secondary_matches(), their merge into
+_on_result_selected()'s Folder Contents tree, _is_within_permitted_roots()
+picking them up, and that the one write-capable context menu action
+("Blueprints Path") is withheld for a secondary-location match -- it
+hard-links the file, and these locations are strictly read-only (never
+indexed, linked, or copied).
+"""
+
+import os
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from PyQt6.QtCore import Qt
+from PyQt6.QtWidgets import QApplication, QTreeWidget, QTreeWidgetItem
+
+from core.app_context import AppContext
+from modules.search.module import SearchModule
+
+_QAPP = QApplication.instance() or QApplication([])
+
+
+@contextmanager
+def _patched_search_module_global(name: str, **mock_kwargs):
+    """patch.dict on a name in modules.search.module's own globals, not
+    patch('modules.search.module.<name>') -- see test_search_readonly.py's
+    identical helper for why: dev-mode dynamic plugin loading can register
+    a second, distinct module object under the same dotted name, and
+    sys.modules may hold that copy instead of the one SearchModule's
+    methods actually read from. Patching the function's own __globals__
+    dict is correct regardless of which module object sys.modules
+    currently holds."""
+    mock = MagicMock(**mock_kwargs)
+    with patch.dict(SearchModule._open_item_externally.__globals__, {name: mock}):
+        yield mock
+
+
+def _context(tmp_path: Path, settings: dict, *, readonly_mode: bool = False) -> AppContext:
+    return AppContext(
+        settings=settings,
+        history={},
+        config_dir=tmp_path,
+        save_settings_callback=MagicMock(),
+        save_history_callback=MagicMock(),
+        log_message_callback=MagicMock(),
+        show_error_callback=MagicMock(),
+        show_info_callback=MagicMock(),
+        get_customer_list_callback=MagicMock(return_value=[]),
+        add_to_history_callback=MagicMock(),
+        readonly_mode=readonly_mode,
+    )
+
+
+def _make_bare_module(app_context: AppContext) -> SearchModule:
+    module = SearchModule()
+    module._app_context = app_context
+    module._widget = None
+    return module
+
+
+class TestGetSecondaryLocations:
+    def test_filters_to_existing_dirs_and_keeps_configured_label(self, tmp_path):
+        cam_dir = tmp_path / 'CAM Files'
+        cam_dir.mkdir()
+        settings = {
+            'secondary_search_locations': [
+                {'label': 'CAM Files', 'path': str(cam_dir)},
+                {'label': 'Missing', 'path': str(tmp_path / 'Posted Code')},
+            ]
+        }
+        module = _make_bare_module(_context(tmp_path, settings))
+
+        assert module._get_secondary_locations() == [('CAM Files', str(cam_dir))]
+
+    def test_blank_label_defaults_to_path_basename(self, tmp_path):
+        posted_dir = tmp_path / 'Posted Code'
+        posted_dir.mkdir()
+        settings = {'secondary_search_locations': [{'label': '', 'path': str(posted_dir)}]}
+        module = _make_bare_module(_context(tmp_path, settings))
+
+        assert module._get_secondary_locations() == [('Posted Code', str(posted_dir))]
+
+    def test_no_setting_returns_empty(self, tmp_path):
+        module = _make_bare_module(_context(tmp_path, {}))
+
+        assert module._get_secondary_locations() == []
+
+
+class TestFindSecondaryMatches:
+    def _write(self, path: Path, content: str, age_seconds: float):
+        path.write_text(content)
+        now = time.time()
+        os.utime(path, (now - age_seconds, now - age_seconds))
+
+    def test_picks_newest_matching_file_per_location(self, tmp_path):
+        cam_dir = tmp_path / 'CAM Files'
+        cam_dir.mkdir()
+        self._write(cam_dir / '27173_RevA.nc', 'old', age_seconds=100)
+        self._write(cam_dir / '27173_RevB.nc', 'new', age_seconds=0)
+        self._write(cam_dir / '99999_Other.nc', 'unrelated', age_seconds=0)
+        settings = {'secondary_search_locations': [{'label': 'CAM Files', 'path': str(cam_dir)}]}
+        module = _make_bare_module(_context(tmp_path, settings))
+
+        matches = module._find_secondary_matches(['27173'])
+
+        assert matches == [('CAM Files', str(cam_dir / '27173_RevB.nc'))]
+
+    def test_matches_case_insensitively(self, tmp_path):
+        cam_dir = tmp_path / 'CAM Files'
+        cam_dir.mkdir()
+        (cam_dir / 'dwg-a.nc').write_text('x')
+        settings = {'secondary_search_locations': [{'label': 'CAM Files', 'path': str(cam_dir)}]}
+        module = _make_bare_module(_context(tmp_path, settings))
+
+        matches = module._find_secondary_matches(['DWG-A'])
+
+        assert matches == [('CAM Files', str(cam_dir / 'dwg-a.nc'))]
+
+    def test_matches_against_any_of_multiple_drawings(self, tmp_path):
+        cam_dir = tmp_path / 'CAM Files'
+        cam_dir.mkdir()
+        (cam_dir / 'DWG-B.nc').write_text('x')
+        settings = {'secondary_search_locations': [{'label': 'CAM Files', 'path': str(cam_dir)}]}
+        module = _make_bare_module(_context(tmp_path, settings))
+
+        matches = module._find_secondary_matches(['DWG-A', 'DWG-B'])
+
+        assert matches == [('CAM Files', str(cam_dir / 'DWG-B.nc'))]
+
+    def test_no_match_omits_the_location_entirely(self, tmp_path):
+        cam_dir = tmp_path / 'CAM Files'
+        cam_dir.mkdir()
+        (cam_dir / 'unrelated.nc').write_text('x')
+        settings = {'secondary_search_locations': [{'label': 'CAM Files', 'path': str(cam_dir)}]}
+        module = _make_bare_module(_context(tmp_path, settings))
+
+        assert module._find_secondary_matches(['27173']) == []
+
+    def test_subdirectory_named_like_the_drawing_is_not_a_match(self, tmp_path):
+        """A filename filter over a directory listing must also check
+        isfile() (CODING_NOTES: File & Directory Operations) -- a
+        directory named after the drawing number must not be returned."""
+        cam_dir = tmp_path / 'CAM Files'
+        cam_dir.mkdir()
+        (cam_dir / '27173_folder').mkdir()
+        settings = {'secondary_search_locations': [{'label': 'CAM Files', 'path': str(cam_dir)}]}
+        module = _make_bare_module(_context(tmp_path, settings))
+
+        assert module._find_secondary_matches(['27173']) == []
+
+    def test_blank_or_empty_drawings_short_circuits_without_scanning(self, tmp_path):
+        cam_dir = tmp_path / 'CAM Files'
+        cam_dir.mkdir()
+        (cam_dir / 'anything.nc').write_text('x')
+        settings = {'secondary_search_locations': [{'label': 'CAM Files', 'path': str(cam_dir)}]}
+        module = _make_bare_module(_context(tmp_path, settings))
+
+        assert module._find_secondary_matches([]) == []
+        assert module._find_secondary_matches(['']) == []
+
+    def test_one_bad_location_does_not_abort_the_rest(self, tmp_path):
+        """Wrap directory scans in OSError handlers, log and continue
+        (CODING_NOTES: File & Directory Operations) -- one bad location
+        must not prevent a match in another configured location."""
+        missing_dir = tmp_path / 'does_not_exist'
+        cam_dir = tmp_path / 'CAM Files'
+        cam_dir.mkdir()
+        (cam_dir / '27173_RevA.nc').write_text('x')
+        module = _make_bare_module(_context(tmp_path, {}))
+        # _get_secondary_locations() itself already filters out
+        # non-existent dirs via os.path.isdir() -- bypass it here to
+        # exercise _find_secondary_matches()'s own OSError guard directly
+        # (e.g. a dir removed between the isdir() check and the scan).
+        module._get_secondary_locations = MagicMock(return_value=[
+            ('Missing', str(missing_dir)), ('CAM Files', str(cam_dir)),
+        ])
+
+        matches = module._find_secondary_matches(['27173'])
+
+        assert matches == [('CAM Files', str(cam_dir / '27173_RevA.nc'))]
+
+
+class TestOnResultSelectedMergesSecondaryMatches:
+    def _module_with_result(self, tmp_path, settings, drawings, job_path=None):
+        module = _make_bare_module(_context(tmp_path, settings))
+        module.folder_tree = QTreeWidget()
+        module.file_preview = None
+        if job_path is None:
+            job_path = tmp_path / 'job'
+            job_path.mkdir()
+        module.search_results = [{
+            'path': str(job_path), 'drawings': drawings, 'customer': 'Acme', 'job_number': '1',
+        }]
+        return module
+
+    def test_secondary_match_added_as_bracketed_top_level_item(self, tmp_path):
+        cam_dir = tmp_path / 'CAM Files'
+        cam_dir.mkdir()
+        (cam_dir / '27173_RevA.nc').write_text('x')
+        settings = {'secondary_search_locations': [{'label': 'CAM Files', 'path': str(cam_dir)}]}
+        module = self._module_with_result(tmp_path, settings, ['27173'])
+
+        module._on_result_selected(0)
+
+        root = module.folder_tree.invisibleRootItem()
+        names = [root.child(i).text(0) for i in range(root.childCount())]
+        assert '[CAM Files] 27173_RevA.nc' in names
+
+    def test_secondary_match_item_carries_path_and_role(self, tmp_path):
+        cam_dir = tmp_path / 'CAM Files'
+        cam_dir.mkdir()
+        match_file = cam_dir / '27173_RevA.nc'
+        match_file.write_text('x')
+        settings = {'secondary_search_locations': [{'label': 'CAM Files', 'path': str(cam_dir)}]}
+        module = self._module_with_result(tmp_path, settings, ['27173'])
+
+        module._on_result_selected(0)
+
+        root = module.folder_tree.invisibleRootItem()
+        secondary_items = [
+            root.child(i) for i in range(root.childCount())
+            if root.child(i).data(0, SearchModule._SECONDARY_MATCH_ROLE)
+        ]
+        assert len(secondary_items) == 1
+        assert secondary_items[0].data(0, Qt.ItemDataRole.UserRole) == str(match_file)
+
+    def test_ordinary_job_folder_entries_are_not_flagged_as_secondary(self, tmp_path):
+        job_path = tmp_path / 'job'
+        job_path.mkdir()
+        (job_path / 'quote.pdf').write_text('x')
+        module = self._module_with_result(tmp_path, {}, ['27173'], job_path=job_path)
+
+        module._on_result_selected(0)
+
+        root = module.folder_tree.invisibleRootItem()
+        assert root.childCount() == 1
+        assert root.child(0).data(0, SearchModule._SECONDARY_MATCH_ROLE) is None
+
+    def test_secondary_matches_still_shown_when_job_folder_is_missing(self, tmp_path):
+        cam_dir = tmp_path / 'CAM Files'
+        cam_dir.mkdir()
+        (cam_dir / '27173_RevA.nc').write_text('x')
+        settings = {'secondary_search_locations': [{'label': 'CAM Files', 'path': str(cam_dir)}]}
+        module = self._module_with_result(
+            tmp_path, settings, ['27173'], job_path=tmp_path / 'missing_job'
+        )
+
+        module._on_result_selected(0)
+
+        root = module.folder_tree.invisibleRootItem()
+        names = [root.child(i).text(0) for i in range(root.childCount())]
+        assert '(folder not found)' in names
+        assert '[CAM Files] 27173_RevA.nc' in names
+
+
+class TestIsWithinPermittedRootsIncludesSecondaryLocations:
+    def test_secondary_location_file_is_permitted(self, tmp_path):
+        cam_dir = tmp_path / 'CAM Files'
+        cam_dir.mkdir()
+        match_file = cam_dir / '27173_RevA.nc'
+        match_file.write_text('x')
+        settings = {'secondary_search_locations': [{'label': 'CAM Files', 'path': str(cam_dir)}]}
+        module = _make_bare_module(_context(tmp_path, settings, readonly_mode=True))
+
+        assert module._is_within_permitted_roots(str(match_file)) is True
+
+    def test_file_outside_every_configured_root_is_not_permitted(self, tmp_path):
+        cam_dir = tmp_path / 'CAM Files'
+        cam_dir.mkdir()
+        settings = {'secondary_search_locations': [{'label': 'CAM Files', 'path': str(cam_dir)}]}
+        module = _make_bare_module(_context(tmp_path, settings, readonly_mode=True))
+        outside_file = tmp_path / 'elsewhere' / 'file.nc'
+        outside_file.parent.mkdir()
+        outside_file.write_text('x')
+
+        assert module._is_within_permitted_roots(str(outside_file)) is False
+
+
+class TestSecondaryMatchContextMenuWithholdsBlueprintsPath:
+    """"Blueprints Path" hard-links the right-clicked file into the
+    blueprints folder -- the one write-capable action reachable from the
+    Folder Contents panel's context menu. A secondary-location match must
+    never offer it, since those locations are strictly read-only.
+
+    folder_tree is a MagicMock here, not a real QTreeWidget: calling
+    _show_file_context_menu() for real would reach
+    self.folder_tree.viewport().mapToGlobal(pos), which needs a live native
+    window handle. That's harmless in isolation, but blows up once this
+    process has already created a few hundred other Qt widgets earlier in
+    a full-suite run -- confirmed by bisection: this test passes alone or
+    in this file alone, but hangs specifically when run after the rest of
+    tests/ in one pytest session. Mocking the tree sidesteps real window
+    creation entirely, which is all this test needs anyway -- it only
+    checks which action labels _show_file_context_menu() adds to its menu.
+    """
+
+    def _item(self, path: str, *, secondary: bool) -> QTreeWidgetItem:
+        item = QTreeWidgetItem([os.path.basename(path)])
+        item.setData(0, Qt.ItemDataRole.UserRole, path)
+        if secondary:
+            item.setData(0, SearchModule._SECONDARY_MATCH_ROLE, True)
+        return item
+
+    def _action_labels(self, module: SearchModule, item: QTreeWidgetItem) -> list:
+        module.folder_tree = MagicMock()
+        module.folder_tree.itemAt.return_value = item
+        with _patched_search_module_global('QMenu') as mock_menu_cls:
+            mock_menu = mock_menu_cls.return_value
+            mock_menu.addAction.return_value = MagicMock()
+            module._show_file_context_menu(None)
+        return [call.args[0] for call in mock_menu.addAction.call_args_list]
+
+    def test_blueprints_path_omitted_for_secondary_match(self, tmp_path):
+        a_file = tmp_path / 'match.nc'
+        a_file.write_text('x')
+        module = _make_bare_module(_context(tmp_path, {}, readonly_mode=False))
+        item = self._item(str(a_file), secondary=True)
+
+        labels = self._action_labels(module, item)
+
+        assert 'Blueprints Path' not in labels
+
+    def test_blueprints_path_still_offered_for_an_ordinary_job_file(self, tmp_path):
+        a_file = tmp_path / 'drawing.pdf'
+        a_file.write_text('x')
+        module = _make_bare_module(_context(tmp_path, {}, readonly_mode=False))
+        item = self._item(str(a_file), secondary=False)
+
+        labels = self._action_labels(module, item)
+
+        assert 'Blueprints Path' in labels

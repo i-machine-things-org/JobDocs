@@ -9,6 +9,7 @@ Provides a UI for configuring application settings including:
 - Experimental features
 """
 
+import os
 from typing import Any, Dict, List, Optional
 
 from PyQt6.QtWidgets import (
@@ -60,6 +61,37 @@ class SettingsDialog(QDialog):
         parent_layout.addWidget(row)
         return row
 
+    def _add_secondary_location_row(self, label: str = '', path: str = ''):
+        """Add one label+path+Browse+Remove row to the Secondary Search
+        Locations list. label_edit/path_edit are stashed directly on the
+        row widget so save() and _remove_secondary_location_row() can read
+        them back without a separate parallel tracking structure."""
+        row = QWidget()
+        h = QHBoxLayout(row)
+        h.setContentsMargins(0, 2, 0, 2)
+        label_edit = QLineEdit(label)
+        label_edit.setPlaceholderText("Label (e.g. CAM Files)")
+        label_edit.setMaximumWidth(140)
+        h.addWidget(label_edit)
+        path_edit = QLineEdit(path)
+        path_edit.setPlaceholderText(r"\\server\share\path")
+        h.addWidget(path_edit, 1)
+        browse_btn = QPushButton("Browse...")
+        browse_btn.clicked.connect(lambda checked=False, e=path_edit: self.browse_dir(e))
+        h.addWidget(browse_btn)
+        remove_btn = QPushButton("Remove")
+        h.addWidget(remove_btn)
+        row.label_edit = label_edit  # type: ignore[attr-defined]
+        row.path_edit = path_edit  # type: ignore[attr-defined]
+        remove_btn.clicked.connect(lambda checked=False, r=row: self._remove_secondary_location_row(r))
+        self._secondary_location_rows.append(row)
+        self._secondary_rows_layout.addWidget(row)
+
+    def _remove_secondary_location_row(self, row: QWidget):
+        self._secondary_location_rows.remove(row)
+        row.setParent(None)
+        row.deleteLater()
+
     def setup_ui(self):
         main_layout = QVBoxLayout(self)
 
@@ -89,6 +121,31 @@ class SettingsDialog(QDialog):
             self._active('itar_blueprints_dir') or self._active('itar_customer_files_dir')
         )
         scroll_layout.addWidget(itar_group)
+
+        # --- Secondary Search Locations ---
+        secondary_group = QGroupBox("Secondary Search Locations (Read-Only)")
+        secondary_vbox = QVBoxLayout(secondary_group)
+        secondary_info = QLabel(
+            "Extra folders Search looks in for the newest file matching a job's "
+            "drawing/part number (e.g. CAM files, posted NC code). Never linked, "
+            "copied, or modified -- view/print only."
+        )
+        secondary_info.setWordWrap(True)
+        secondary_info.setStyleSheet("color: gray; font-size: 9pt;")
+        secondary_vbox.addWidget(secondary_info)
+
+        self._secondary_rows_layout = QVBoxLayout()
+        secondary_vbox.addLayout(self._secondary_rows_layout)
+        self._secondary_location_rows: List[QWidget] = []
+        for entry in self.settings.get('secondary_search_locations', []):
+            self._add_secondary_location_row(entry.get('label', ''), entry.get('path', ''))
+
+        add_location_btn = QPushButton("Add Location...")
+        add_location_btn.clicked.connect(lambda: self._add_secondary_location_row())
+        secondary_vbox.addWidget(add_location_btn)
+
+        secondary_group.setVisible(self._active('secondary_search_locations'))
+        scroll_layout.addWidget(secondary_group)
 
         # --- Link Type ---
         link_group = QGroupBox("Link Type")
@@ -348,6 +405,17 @@ class SettingsDialog(QDialog):
             self.settings['itar_blueprints_dir'] = self.itar_blueprints_edit.text()
         if self._active('itar_customer_files_dir'):
             self.settings['itar_customer_files_dir'] = self.itar_customer_files_edit.text()
+
+        if self._active('secondary_search_locations'):
+            locations = []
+            for row in self._secondary_location_rows:
+                path = row.path_edit.text().strip()  # type: ignore[attr-defined]
+                if not path:
+                    continue
+                label_text = row.label_edit.text().strip()  # type: ignore[attr-defined]
+                label = label_text or os.path.basename(path.rstrip('\\/'))
+                locations.append({'label': label, 'path': path})
+            self.settings['secondary_search_locations'] = locations
 
         if self._active('link_type'):
             if self.hard_radio.isChecked():
