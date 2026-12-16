@@ -65,13 +65,14 @@ Source: "..\windows\icon.ico";     DestDir: "{app}"; Flags: ignoreversion
 ; main.py's _is_readonly_install(). core\* is copied in full, which does
 ; include settings_dialog.py, but that's dead weight on disk, not a live
 ; UI surface: main.py only calls setup_menu() (which builds the File menu
-; containing the Settings action) when readonly_mode is False, so a
-; Kiosk install's menu bar is never constructed and there is no way to
-; reach the Settings dialog at runtime (CodeRabbit, PR #317 promotion
-; review, and a correction to this same comment's first pass at that
-; finding -- verify main.py's actual menu-construction gate before
-; claiming a UI surface is reachable, not just whether its underlying
-; code is copied).
+; containing the Settings action) when readonly_mode is False -- a Kiosk
+; install instead gets setup_kiosk_help_menu()'s Help-only menu bar (Check
+; for Updates, Re-enable Update Notifications, About; no Run Setup Wizard),
+; so there is still no way to reach the Settings dialog at runtime
+; (CodeRabbit, PR #317 promotion review, and a correction to this same
+; comment's first pass at that finding -- verify main.py's actual
+; menu-construction gate before claiming a UI surface is reachable, not
+; just whether its underlying code is copied).
 Source: "..\app\main.py";              DestDir: "{app}\app";                 Flags: ignoreversion
 Source: "..\app\core\*";               DestDir: "{app}\app\core";            Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\app\shared\*";             DestDir: "{app}\app\shared";          Flags: ignoreversion recursesubdirs createallsubdirs

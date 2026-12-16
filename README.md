@@ -44,8 +44,9 @@ two Windows installers — download whichever fits the machine:
   build for shared/shop-floor machines that should look up jobs but not create, edit, or
   browse the filesystem. Only the Search tab's module code is on disk (the Job, Quote,
   and Bulk tabs are never installed, not merely hidden). The Settings dialog's code is
-  also on disk but unreachable — Kiosk never builds a menu bar, so there's no File menu
-  to open it from. It never indexes or searches ITAR-controlled directories, and its
+  also on disk but unreachable — Kiosk's menu bar is Help-only (Check for Updates,
+  Re-enable Update Notifications, About; no Run Setup Wizard), with no File menu to
+  reach Settings from. It never indexes or searches ITAR-controlled directories, and its
   Search tab offers no "open folder" / "copy path" — only printing and viewing
   individual files. It installs and updates independently of the full app
   (separate Start Menu entry, separate uninstall) and can coexist with it on the same
@@ -66,12 +67,13 @@ time, not a file it writes and a user could delete afterward). To actually restr
 a shared machine's user can do, run it under a separately managed Windows account with
 the installation directory locked down.
 
-JobDocs Kiosk has no menu bar and no first-run setup wizard (both write-capable admin
+JobDocs Kiosk has no File menu and no first-run setup wizard (both write-capable admin
 surfaces) — the JobDocs Kiosk installer itself prompts for the customer files, ITAR
 customer files, blueprints, and ITAR blueprints directories instead. Leave the ITAR
 fields blank if the site doesn't use them. Re-run the installer to change these later;
 it pre-fills your previous answers. The Settings dialog's code ships with Kiosk too,
-but there's no File → Settings to open it from — the menu bar itself is never built.
+but there's no File → Settings to open it from — the menu bar only ever gets a
+Help menu (Check for Updates, Re-enable Update Notifications, About).
 
 ### Linux (Flatpak)
 
