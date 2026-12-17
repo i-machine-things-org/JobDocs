@@ -147,7 +147,7 @@ class TestFindQuoteFoldersLogsOnError:
         def _raise(*_args, **_kwargs):
             raise OSError("permission denied")
 
-        monkeypatch.setattr(os, 'listdir', _raise)
+        monkeypatch.setattr(os, 'scandir', _raise)
 
         ctx = _make_context()
         with caplog.at_level(logging.DEBUG, logger='core.app_context'):

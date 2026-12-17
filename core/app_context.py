@@ -389,14 +389,26 @@ class AppContext:
         if after_customer.startswith('{job_folder}/'):
             suffix = after_customer.replace('{job_folder}/', '', 1)
             try:
-                for item in os.listdir(customer_path):
-                    if cancelled():
-                        break
-                    item_path = os.path.join(customer_path, item)
-                    if os.path.isdir(item_path):
-                        expected_docs_path = os.path.join(item_path, suffix)
-                        if os.path.exists(expected_docs_path):
-                            jobs.append(_job(item, expected_docs_path))
+                # scandir(), not listdir() + a path-based isdir() per
+                # entry: DirEntry.is_dir() reuses the stat info the
+                # directory read already returned instead of re-stat'ing
+                # each entry individually (a separate network round trip
+                # per entry on a mapped drive) -- measured across every
+                # real customer directory in one shop's production data:
+                # ~22ms/customer average, this being the dominant per-
+                # entry cost (user report, PR #367).
+                with os.scandir(customer_path) as it:
+                    for entry in it:
+                        if cancelled():
+                            break
+                        try:
+                            is_dir = entry.is_dir()
+                        except OSError:
+                            continue
+                        if is_dir:
+                            expected_docs_path = os.path.join(entry.path, suffix)
+                            if os.path.exists(expected_docs_path):
+                                jobs.append(_job(entry.name, expected_docs_path))
             except OSError as e:
                 logger.debug("find_job_folders: OSError %s", e)
                 if errors is not None:
@@ -432,11 +444,24 @@ class AppContext:
                     base_path = os.path.join(customer_path, base_dir_part) if base_dir_part else customer_path
                     if os.path.exists(base_path):
                         try:
-                            for po_dir in sorted(os.listdir(base_path)):
+                            # scandir(), not listdir() + a path-based
+                            # isdir() per entry -- see the simpler branch
+                            # above's identical comment. sorted() still
+                            # needed: scandir()'s own entry order isn't
+                            # guaranteed alphabetical the way the original
+                            # sorted(os.listdir(...)) was.
+                            with os.scandir(base_path) as it:
+                                po_dir_entries = sorted(it, key=lambda e: e.name)
+                            for po_entry in po_dir_entries:
                                 if cancelled():
                                     break
-                                po_path = os.path.join(base_path, po_dir)
-                                if not os.path.isdir(po_path):
+                                po_dir = po_entry.name
+                                po_path = po_entry.path
+                                try:
+                                    po_is_dir = po_entry.is_dir()
+                                except OSError:
+                                    po_is_dir = False
+                                if not po_is_dir:
                                     continue
 
                                 matches_po_name = (
@@ -498,17 +523,24 @@ class AppContext:
                                             len(po_dir) - len(po_name_suffix) if po_name_suffix else len(po_dir)
                                         )
                                         po_number = po_dir[len(po_name_prefix):po_number_end]
-                                        for item in sorted(os.listdir(sub_path)):
+                                        with os.scandir(sub_path) as sub_it:
+                                            sub_entries = sorted(sub_it, key=lambda e: e.name)
+                                        for item_entry in sub_entries:
                                             if cancelled():
                                                 break
-                                            item_path = os.path.join(sub_path, item)
-                                            if os.path.isdir(item_path):
+                                            try:
+                                                item_is_dir = item_entry.is_dir()
+                                            except OSError:
+                                                item_is_dir = False
+                                            if item_is_dir:
                                                 if suffix:
-                                                    expected_docs_path = os.path.join(item_path, suffix)
+                                                    expected_docs_path = os.path.join(item_entry.path, suffix)
                                                     if os.path.exists(expected_docs_path):
-                                                        jobs.append(_job(item, expected_docs_path, po_number))
+                                                        jobs.append(
+                                                            _job(item_entry.name, expected_docs_path, po_number)
+                                                        )
                                                 else:
-                                                    jobs.append(_job(item, item_path, po_number))
+                                                    jobs.append(_job(item_entry.name, item_entry.path, po_number))
 
                                 if not handled_as_po_container:
                                     # Doesn't match the PO folder's naming convention (or its
@@ -531,17 +563,21 @@ class AppContext:
                     prefix_path = os.path.join(customer_path, prefix) if prefix else customer_path
                     if os.path.exists(prefix_path):
                         try:
-                            for item in os.listdir(prefix_path):
-                                if cancelled():
-                                    break
-                                item_path = os.path.join(prefix_path, item)
-                                if os.path.isdir(item_path):
-                                    if suffix:
-                                        expected_docs_path = os.path.join(item_path, suffix)
-                                        if os.path.exists(expected_docs_path):
-                                            jobs.append(_job(item, expected_docs_path))
-                                    else:
-                                        jobs.append(_job(item, item_path))
+                            with os.scandir(prefix_path) as it:
+                                for entry in it:
+                                    if cancelled():
+                                        break
+                                    try:
+                                        is_dir = entry.is_dir()
+                                    except OSError:
+                                        continue
+                                    if is_dir:
+                                        if suffix:
+                                            expected_docs_path = os.path.join(entry.path, suffix)
+                                            if os.path.exists(expected_docs_path):
+                                                jobs.append(_job(entry.name, expected_docs_path))
+                                        else:
+                                            jobs.append(_job(entry.name, entry.path))
                         except OSError as e:
                             logger.debug("find_job_folders: OSError: %s", e)
                             if errors is not None:
@@ -580,13 +616,18 @@ class AppContext:
 
         if os.path.exists(quotes_dir):
             try:
-                items = os.listdir(quotes_dir)
-                for item in items:
-                    if cancelled():
-                        break
-                    item_path = os.path.join(quotes_dir, item)
-                    if os.path.isdir(item_path):
-                        quotes.append((item, item_path))
+                # scandir(), not listdir() + a path-based isdir() per
+                # entry -- see find_job_folders()'s identical comment.
+                with os.scandir(quotes_dir) as it:
+                    for entry in it:
+                        if cancelled():
+                            break
+                        try:
+                            is_dir = entry.is_dir()
+                        except OSError:
+                            continue
+                        if is_dir:
+                            quotes.append((entry.name, entry.path))
             except OSError as e:
                 logger.warning("find_quote_folders: OSError %s", e)
 
