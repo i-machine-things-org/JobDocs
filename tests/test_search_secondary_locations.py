@@ -12,6 +12,7 @@ indexed, linked, or copied).
 import os
 import time
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -287,6 +288,71 @@ class TestOnResultSelectedMergesSecondaryMatches:
         assert '[CAM Files] 27173_RevA.nc' in names
 
 
+class TestOnResultSelectedFallsBackToSearchTermWithNoRow:
+    """A part/drawing number typed into Search with no matching (or no
+    currently Active) JobBOSS job has zero rows to select at all --
+    itemSelectionChanged never fires, so the only way a secondary-location
+    match still surfaces is by also matching against the raw search term,
+    not just a selected row's own drawings (user report, PR #367
+    follow-up: searching "50-02126" against a share containing that exact
+    file found nothing because the search itself returned 0 job results)."""
+
+    def _module(self, tmp_path, settings, search_term=''):
+        module = _make_bare_module(_context(tmp_path, settings))
+        module.folder_tree = QTreeWidget()
+        module.file_preview = None
+        module.search_results = []
+        module._last_search_term = search_term
+        return module
+
+    def test_matches_the_search_term_when_no_row_is_selected(self, tmp_path):
+        cam_dir = tmp_path / 'CAM Files'
+        cam_dir.mkdir()
+        (cam_dir / '50-02126 Rev A.mcam').write_text('x')
+        settings = {'secondary_search_locations': [{'label': 'CAM Files', 'path': str(cam_dir)}]}
+        module = self._module(tmp_path, settings, search_term='50-02126')
+
+        module._on_result_selected(-1)
+
+        root = module.folder_tree.invisibleRootItem()
+        names = [root.child(i).text(0) for i in range(root.childCount())]
+        assert '[CAM Files] 50-02126 Rev A.mcam' in names
+        assert '(folder not found)' not in names, \
+            "no result exists to select at all -- don't show a 'not found' placeholder for it"
+
+    def test_no_search_term_and_no_row_shows_nothing(self, tmp_path):
+        cam_dir = tmp_path / 'CAM Files'
+        cam_dir.mkdir()
+        (cam_dir / 'anything.mcam').write_text('x')
+        settings = {'secondary_search_locations': [{'label': 'CAM Files', 'path': str(cam_dir)}]}
+        module = self._module(tmp_path, settings, search_term='')
+
+        module._on_result_selected(-1)
+
+        assert module.folder_tree.invisibleRootItem().childCount() == 0
+
+    def test_selected_row_still_combines_its_own_drawings_with_the_search_term(self, tmp_path):
+        """The search term and the selected row's drawings are both fed
+        in -- searching by customer name (term doesn't match any CAM
+        filename) must not regress a job whose own drawing number does."""
+        cam_dir = tmp_path / 'CAM Files'
+        cam_dir.mkdir()
+        (cam_dir / 'DWG-42.mcam').write_text('x')
+        settings = {'secondary_search_locations': [{'label': 'CAM Files', 'path': str(cam_dir)}]}
+        module = self._module(tmp_path, settings, search_term='acme')
+        job_path = tmp_path / 'job'
+        job_path.mkdir()
+        module.search_results = [{
+            'path': str(job_path), 'drawings': ['DWG-42'], 'customer': 'Acme', 'job_number': '1',
+        }]
+
+        module._on_result_selected(0)
+
+        root = module.folder_tree.invisibleRootItem()
+        names = [root.child(i).text(0) for i in range(root.childCount())]
+        assert '[CAM Files] DWG-42.mcam' in names
+
+
 class TestIsWithinPermittedRootsIncludesSecondaryLocations:
     def test_secondary_location_file_is_permitted(self, tmp_path):
         cam_dir = tmp_path / 'CAM Files'
@@ -363,3 +429,46 @@ class TestSecondaryMatchContextMenuWithholdsBlueprintsPath:
         labels = self._action_labels(module, item)
 
         assert 'Blueprints Path' in labels
+
+
+class TestSearchFromIndexRefreshesSecondaryMatchesWithNoSelection:
+    """_search_from_index()'s own _apply_sort() call never restores a
+    selection (it's always a fresh search there) -- itemSelectionChanged
+    doesn't fire on its own, so without an explicit refresh a secondary-
+    location match for the typed term would never appear even when the
+    index *does* find job results, exactly like the zero-result case
+    (user report, PR #367 follow-up)."""
+
+    def _module(self, tmp_path, settings):
+        module = _make_bare_module(_context(tmp_path, settings))
+        module.folder_tree = QTreeWidget()
+        module.file_preview = None
+        module.search_table = MagicMock()
+        module.search_table.currentRow.return_value = -1
+        module.search_status_label = MagicMock()
+        module._active_job_filter = None
+        return module
+
+    def test_success_path_still_shows_a_secondary_match_for_the_term(self, tmp_path):
+        cam_dir = tmp_path / 'CAM Files'
+        cam_dir.mkdir()
+        (cam_dir / '50-02126 Rev A.mcam').write_text('x')
+        settings = {'secondary_search_locations': [{'label': 'CAM Files', 'path': str(cam_dir)}]}
+        module = self._module(tmp_path, settings)
+        # _execute_search() (the only real caller) always sets this before
+        # calling _search_from_index() -- set it directly here since the
+        # test calls _search_from_index() on its own.
+        module._last_search_term = '50-02126'
+        module._index = MagicMock()
+        module._index.search_jobs.return_value = [
+            {'date': datetime(2026, 1, 1), 'customer': 'Acme', 'job_number': '1001',
+             'po_number': '', 'description': '', 'drawings': [], 'path': str(tmp_path / 'job')},
+        ]
+        module._index.search_quotes.return_value = []
+
+        result = module._search_from_index('50-02126', True, True, True, True, False)
+
+        assert result is True
+        root = module.folder_tree.invisibleRootItem()
+        names = [root.child(i).text(0) for i in range(root.childCount())]
+        assert '[CAM Files] 50-02126 Rev A.mcam' in names

@@ -20,7 +20,7 @@ from PyQt6.QtWidgets import (
     QStyleFactory, QMessageBox
 )
 
-from shared.utils import get_os_type, get_os_text
+from shared.utils import get_os_type, get_os_text, normalize_pasted_path
 
 
 class SettingsDialog(QDialog):
@@ -409,7 +409,12 @@ class SettingsDialog(QDialog):
         if self._active('secondary_search_locations'):
             locations = []
             for row in self._secondary_location_rows:
-                path = row.path_edit.text().strip()  # type: ignore[attr-defined]
+                # normalize_pasted_path() strips a quote-wrapped path
+                # (Windows "Copy as path") or a file:// URI (dragged from a
+                # browser) down to a plain path, so it's stored clean here
+                # rather than left to work only because Search's own read
+                # path re-normalizes it every time.
+                path = normalize_pasted_path(row.path_edit.text())  # type: ignore[attr-defined]
                 if not path:
                     continue
                 label_text = row.label_edit.text().strip()  # type: ignore[attr-defined]

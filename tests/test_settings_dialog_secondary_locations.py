@@ -116,3 +116,28 @@ class TestSaveSerializesSecondaryLocations:
         assert dialog.settings['secondary_search_locations'] == [
             {'label': 'CAM Files', 'path': r'Z:\CNC DATA\CAM Files'},
         ]
+
+    def test_save_strips_a_quote_wrapped_pasted_path(self, qapp):
+        """Windows Explorer's "Copy as path" wraps a multi-word path in
+        double quotes -- store the clean path, not the literal quotes
+        (user report, PR #367 follow-up)."""
+        dialog = SettingsDialog({})
+        dialog._add_secondary_location_row('Posted Code', '"Z:\\CNC DATA\\Posted Code"')
+
+        dialog.save()
+
+        assert dialog.settings['secondary_search_locations'] == [
+            {'label': 'Posted Code', 'path': 'Z:\\CNC DATA\\Posted Code'},
+        ]
+
+    def test_save_converts_a_file_uri_pasted_path(self, qapp):
+        """A folder dragged from a browser can paste as a file:// URI
+        instead of a plain path (user report, PR #367 follow-up)."""
+        dialog = SettingsDialog({})
+        dialog._add_secondary_location_row('CAM Files', 'file:///Z:/CNC DATA/CAM Files')
+
+        dialog.save()
+
+        assert dialog.settings['secondary_search_locations'] == [
+            {'label': 'CAM Files', 'path': 'Z:/CNC DATA/CAM Files'},
+        ]

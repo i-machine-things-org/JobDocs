@@ -33,7 +33,9 @@ from PyQt6 import uic
 from core.base_module import BaseModule
 from core.search_index import SearchIndex, _parse_job_folder
 from shared import jobboss_db as db_integration
-from shared.utils import open_folder, reveal_in_file_manager, get_config_dir, is_reparse_point
+from shared.utils import (
+    open_folder, reveal_in_file_manager, get_config_dir, is_reparse_point, normalize_pasted_path,
+)
 from shared.widgets import print_files_with_dialog
 
 logger = logging.getLogger(__name__)
@@ -721,6 +723,13 @@ class SearchModule(BaseModule):
         # review). That fetch can't be cancelled, so its delivery runs this
         # term instead of being dropped.
         self._pending_active_search: Optional[Tuple[int, str]] = None
+        # The term _execute_search() last actually ran, fed into
+        # _find_secondary_matches() alongside the selected row's own
+        # drawings (if any) -- a part/drawing number with no matching (or
+        # no currently Active) JobBOSS job still has no row to select at
+        # all, and would otherwise never trigger a secondary-location
+        # lookup. See _refresh_secondary_matches().
+        self._last_search_term: str = ''
 
         # Widget references
         self.search_edit = None
@@ -1150,6 +1159,7 @@ class SearchModule(BaseModule):
         disabled it already, and the index-query path below never disables
         it at all -- nothing else would re-enable it in that case.
         """
+        self._last_search_term = search_term
         self.search_btn.setEnabled(True)
 
         self.search_table.setRowCount(0)
@@ -1210,6 +1220,11 @@ class SearchModule(BaseModule):
                 and self._index.is_fully_covered(customer_dirs, bp_dirs)
             ):
                 self.search_status_label.setText("Found 0 result(s)")
+                # No row exists to select, so the itemSelectionChanged
+                # signal driving _on_result_selected() never fires on its
+                # own -- but a secondary-location match for the typed term
+                # can still exist even with zero JobBOSS/folder results.
+                self._on_result_selected(-1)
                 return
 
         # --- Fallback: live filesystem walk ---
@@ -1277,6 +1292,12 @@ class SearchModule(BaseModule):
         self.search_results = results
         self._apply_sort()
         self.search_status_label.setText(f"Found {len(results)} result(s)")
+        # _apply_sort() here never restores a selection (no selected_path
+        # passed -- this is a fresh search), so itemSelectionChanged never
+        # fires on its own; refresh secondary-location matches for the
+        # typed term directly, same as the zero-result path above.
+        if self.search_table is not None:
+            self._on_result_selected(self.search_table.currentRow())
         return True
 
     def _passes_active_filter(self, result: Dict[str, Any]) -> bool:
@@ -1489,6 +1510,15 @@ class SearchModule(BaseModule):
         )
 
         self._apply_sort(selected_path=selected_path)
+        # _rebuild_table() only fires itemSelectionChanged (and so
+        # _on_result_selected()) when a prior selection is actually
+        # restored. When it isn't -- no prior selection, or that result
+        # dropped out of the rebuilt list -- nothing re-selects a row, so
+        # refresh explicitly; this is what surfaces a secondary-location
+        # match for the typed term when this (fallback filesystem) search
+        # finds zero job-folder results at all. Harmless no-op duplicate
+        # work on the path where a selection *was* just restored.
+        self._on_result_selected(self.search_table.currentRow())
 
         self.search_progress.hide()
         self.search_btn.setEnabled(True)
@@ -1537,6 +1567,7 @@ class SearchModule(BaseModule):
         self.search_edit.clear()
         self.search_table.setRowCount(0)
         self.search_results.clear()
+        self._last_search_term = ''
         self.folder_tree.clear()
         if self.file_preview is not None:
             self.file_preview.clear()
@@ -1589,10 +1620,15 @@ class SearchModule(BaseModule):
         customer/blueprint dirs there's no ITAR split to apply here, and
         they're never indexed, linked, or copied into a job folder; see
         _find_secondary_matches().
+
+        Each stored path is normalized (shared.utils.normalize_pasted_path)
+        before the isdir() check, so an already-saved quote-wrapped or
+        file:// entry starts resolving immediately rather than staying
+        silently dropped until someone notices and retypes it in Settings.
         """
         locations = []
         for entry in self.app_context.get_setting('secondary_search_locations', []):
-            path = entry.get('path', '')
+            path = normalize_pasted_path(entry.get('path', ''))
             if path and os.path.isdir(path):
                 label = entry.get('label', '') or os.path.basename(path.rstrip('\\/'))
                 locations.append((label, path))
@@ -1781,30 +1817,55 @@ class SearchModule(BaseModule):
             self.file_preview.clear()
 
     def _on_result_selected(self, row: int):
-        """Populate folder tree when a search result row is selected.
+        """Populate folder tree when a search result row is selected (or
+        when there's no row to select at all -- row may be -1, e.g. right
+        after a search with zero results, or one whose first result simply
+        isn't auto-selected; see the call sites in _execute_search()/
+        _search_from_index()/_on_search_finished()).
 
         Secondary-location matches (see _find_secondary_matches) are merged
         into the same tree as extra top-level entries, labeled with their
         configured location name, rather than living in a separate panel --
-        they're still just "things found for this job", same as the job's
-        own folder contents.
+        they're still just "things found for this search", same as a job's
+        own folder contents. Looked up by the selected row's own drawings
+        *and* the raw search term together: a part/drawing number typed
+        into Search with no matching (or no currently Active) JobBOSS job
+        has no row to select at all, so the term itself is the only signal
+        available, and omitting it would mean this feature never fires for
+        exactly the case it exists for.
+
+        Guards on folder_tree being built: a real caller can only reach
+        this once the Search tab's widget exists (it's wired up as a Qt
+        signal connection inside _create_widget() itself), but
+        _execute_search()/_search_from_index() now call this directly too
+        (not just via the signal) so a secondary-location match still
+        shows up even when nothing gets auto-selected -- a unit test
+        exercising either of those without building the real widget
+        (an established pattern elsewhere in this module's test suite)
+        would otherwise crash here on a lazily-constructed None.
         """
+        if self.folder_tree is None:
+            return
         self.folder_tree.clear()
         if self.file_preview is not None:
             self.file_preview.clear()
-        if row < 0 or row >= len(self.search_results):
-            return
 
-        result = self.search_results[row]
-        path = result['path']
-        if not os.path.exists(path):
-            item = QTreeWidgetItem(["(folder not found)"])
-            item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEnabled)
-            self.folder_tree.addTopLevelItem(item)
-        else:
-            self._populate_tree_level(self.folder_tree.invisibleRootItem(), path)
+        drawings: List[str] = []
+        if 0 <= row < len(self.search_results):
+            result = self.search_results[row]
+            path = result['path']
+            if not os.path.exists(path):
+                item = QTreeWidgetItem(["(folder not found)"])
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEnabled)
+                self.folder_tree.addTopLevelItem(item)
+            else:
+                self._populate_tree_level(self.folder_tree.invisibleRootItem(), path)
+            drawings = list(result.get('drawings', []))
 
-        for label, match_path in self._find_secondary_matches(result.get('drawings', [])):
+        if self._last_search_term:
+            drawings = drawings + [self._last_search_term]
+
+        for label, match_path in self._find_secondary_matches(drawings):
             item = QTreeWidgetItem([f"[{label}] {os.path.basename(match_path)}"])
             item.setData(0, Qt.ItemDataRole.UserRole, match_path)
             item.setData(0, self._SECONDARY_MATCH_ROLE, True)

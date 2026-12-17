@@ -10,6 +10,7 @@ from shared.utils import (
     get_os_text,
     get_next_number,
     is_reparse_point,
+    normalize_pasted_path,
 )
 
 
@@ -185,3 +186,41 @@ class TestIsReparsePoint:
     def test_non_windows_real_directory_is_not_a_reparse_point(self, monkeypatch, tmp_path):
         monkeypatch.setattr(os, 'name', 'posix')
         assert is_reparse_point(str(tmp_path)) is False
+
+
+# ---------------------------------------------------------------------------
+# normalize_pasted_path
+# ---------------------------------------------------------------------------
+
+class TestNormalizePastedPath:
+    """A plausible-looking but unusable path silently drops a Secondary
+    Search Location from _get_secondary_locations() with no indication why
+    (user report, PR #367 follow-up) -- Windows Explorer's "Copy as path"
+    wraps multi-word paths in double quotes, and dragging a folder from a
+    browser yields a file:// URI instead of a plain path."""
+
+    def test_plain_path_is_unchanged(self):
+        assert normalize_pasted_path(r'Z:\CNC DATA\CAM Files') == r'Z:\CNC DATA\CAM Files'
+
+    def test_strips_double_quotes_from_copy_as_path(self):
+        assert normalize_pasted_path('"Z:\\CNC DATA\\Posted Code"') == 'Z:\\CNC DATA\\Posted Code'
+
+    def test_strips_single_quotes(self):
+        assert normalize_pasted_path("'Z:/single/quoted'") == 'Z:/single/quoted'
+
+    def test_converts_file_uri_to_local_path(self):
+        assert normalize_pasted_path('file:///Z:/CNC DATA/CAM Files') == 'Z:/CNC DATA/CAM Files'
+
+    def test_converts_percent_encoded_file_uri(self):
+        assert normalize_pasted_path('file:///Z:/CNC%20DATA/CAM%20Files') == 'Z:/CNC DATA/CAM Files'
+
+    def test_strips_surrounding_whitespace(self):
+        assert normalize_pasted_path('  Z:\\CAM  ') == 'Z:\\CAM'
+
+    def test_blank_input_returns_blank(self):
+        assert normalize_pasted_path('') == ''
+
+    def test_unmatched_quote_is_left_alone(self):
+        """A single stray quote (not a matched wrapping pair) isn't
+        Explorer's "Copy as path" output -- don't mangle it."""
+        assert normalize_pasted_path('Z:\\CAM "Files') == 'Z:\\CAM "Files'
