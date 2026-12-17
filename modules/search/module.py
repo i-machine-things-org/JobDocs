@@ -896,7 +896,7 @@ class SearchModule(BaseModule):
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.addWidget(self.search_table)
 
-        folder_group = QGroupBox("Folder Contents")
+        folder_group = QGroupBox("Job Contents")
         folder_layout = QVBoxLayout()
         folder_layout.setContentsMargins(5, 5, 5, 5)
         self.folder_tree = QTreeWidget()
@@ -1801,7 +1801,7 @@ class SearchModule(BaseModule):
             QApplication.clipboard().setText(path)
             self.search_status_label.setText("Path copied to clipboard")
 
-    # ==================== Folder Contents Panel ====================
+    # ==================== Job Contents Panel ====================
 
     def _on_folder_file_selected(self, current, previous):
         """Preview the file selected in the folder tree"""

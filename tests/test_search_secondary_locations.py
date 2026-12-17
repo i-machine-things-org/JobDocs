@@ -2,7 +2,7 @@
 read-only reference folders (e.g. CAM Files, Posted Code) searched by a
 job's drawing/part number for the newest matching file. Covers
 _get_secondary_locations(), _find_secondary_matches(), their merge into
-_on_result_selected()'s Folder Contents tree, _is_within_permitted_roots()
+_on_result_selected()'s Job Contents tree, _is_within_permitted_roots()
 picking them up, and that the one write-capable context menu action
 ("Blueprints Path") is withheld for a secondary-location match -- it
 hard-links the file, and these locations are strictly read-only (never
@@ -379,7 +379,7 @@ class TestIsWithinPermittedRootsIncludesSecondaryLocations:
 class TestSecondaryMatchContextMenuWithholdsBlueprintsPath:
     """"Blueprints Path" hard-links the right-clicked file into the
     blueprints folder -- the one write-capable action reachable from the
-    Folder Contents panel's context menu. A secondary-location match must
+    Job Contents panel's context menu. A secondary-location match must
     never offer it, since those locations are strictly read-only.
 
     folder_tree is a MagicMock here, not a real QTreeWidget: calling

@@ -311,7 +311,7 @@ The **Search** tab provides powerful search capabilities:
   still stumble onto them, just without flagging anything as unusual); the report groups unrecognized
   folders ahead of near-miss PO-naming typos so the ones most likely to need fixing stand out.
 - **Secondary Search Locations** — configure any number of extra, read-only reference folders in
-  Settings (e.g. a CAM files share, a posted NC code share). The Folder Contents panel shows the newest
+  Settings (e.g. a CAM files share, a posted NC code share). The Job Contents panel shows the newest
   file *anywhere under* each configured location (including subfolders — these are searched recursively,
   not just their top level) whose name contains the typed search term and/or the selected job's own
   drawing/part numbers, labeled `[Location Name] filename`. This runs for the search term itself, not
