@@ -298,9 +298,12 @@ The **Search** tab provides powerful search capabilities:
   - **Strict Format** (Faster) — only searches properly formatted job folders; filter by specific fields (customer, job #, description, drawings)
 - Strict Format searches use a background-built SQLite index for speed. A zero-result search trusts the
   index rather than re-verifying every customer/blueprint folder against disk (which previously cost
-  multiple seconds on a large network share) — a job or blueprint file added since the last background
-  index pass (once per launch) won't show up in search until the next pass or a manual **Rebuild Search
-  Index** (Tools menu).
+  multiple seconds on a large network share) — a job, blueprint, or Secondary Search Location file added
+  since the last index update won't show up in search until the next one. The **⟳ Refresh Index** button
+  (next to Search/Clear) triggers an incremental update on demand — only directories that actually
+  changed get re-walked, so it's cheap when nothing's changed and still picks up anything new. **Rebuild
+  Search Index** (Tools menu) instead does a full clear-and-rescan, for when the index is suspected wrong
+  rather than just behind.
 - Click column headers to sort results
 - Double-click a result to open the job folder
 - Right-click for context menu (copy path, open location, print)

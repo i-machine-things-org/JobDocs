@@ -300,6 +300,33 @@ def _make_module_for_rebuild_index() -> SearchModule:
     return module
 
 
+class TestRefreshIndexButton:
+    """The Search tab's "Refresh Index" button calls start_indexer()'s
+    incremental update (only directories that are actually stale get
+    re-walked), not rebuild_search_index()'s full clear+rescan -- it's the
+    user-facing "check now" action for is_fully_covered() no longer
+    re-verifying freshness live on every search (see that method's own
+    docstring)."""
+
+    def test_calls_the_incremental_indexer_not_a_full_rebuild(self):
+        module = _make_module_for_rebuild_index()
+
+        module._on_refresh_index_clicked()
+
+        module.start_indexer.assert_called_once_with()
+
+    def test_repeat_click_while_running_is_a_safe_noop(self):
+        """start_indexer() itself already no-ops when a worker is running
+        -- this just proves the button's handler doesn't add its own
+        guard that could get out of sync with that one."""
+        module = _make_module_for_rebuild_index()
+
+        module._on_refresh_index_clicked()
+        module._on_refresh_index_clicked()
+
+        assert module.start_indexer.call_count == 2
+
+
 class TestRebuildSearchIndex:
     """rebuild_search_index() must never block the GUI thread on an
     in-flight indexer (CodeRabbit, PR #329) -- a cancel()+wait() here would

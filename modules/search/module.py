@@ -897,6 +897,25 @@ class SearchModule(BaseModule):
         if self.search_status_label and not (self._worker and self._worker.isRunning()):
             self.search_status_label.setText(f"Index ready — {job_count} jobs")
 
+    def _on_refresh_index_clicked(self):
+        """Search tab's "Refresh Index" button -- the incremental update
+        (start_indexer(), not rebuild_search_index()'s full clear+rescan):
+        only directories that are actually stale get re-walked (same
+        staleness checks the once-per-launch background pass already
+        uses), so this is cheap when nothing's changed and still picks up
+        a file added since then. Exists because is_fully_covered() no
+        longer re-verifies that live on every search (see its own
+        docstring) -- a zero-result search now trusts the index until the
+        next launch or an explicit refresh/rebuild, so this button is the
+        user-facing "no, really, check now" action for that trade-off, not
+        just a Tools-menu afterthought for suspected corruption the way
+        Rebuild Search Index is. Progress/completion text comes from the
+        same _on_index_progress()/_on_index_result() signal handlers
+        start_indexer() already wires up; start_indexer() itself is a
+        no-op if a worker is already running, so a repeat click is safe.
+        """
+        self.start_indexer()
+
     def get_widget(self) -> QWidget:
         if self._widget is None:
             self._widget = self._create_widget()
@@ -928,6 +947,7 @@ class SearchModule(BaseModule):
         self.more_options_content = widget.more_options_content
         self.search_btn = widget.search_btn
         self.cancel_btn = widget.cancel_btn
+        self.refresh_index_btn = widget.refresh_index_btn
 
         # Keep criteria group compact, let results group expand
         widget.layout().setStretchFactor(widget.searchCriteriaGroup, 0)
@@ -988,6 +1008,7 @@ class SearchModule(BaseModule):
         self.cancel_btn.clicked.connect(self.cancel_search)
         self.search_edit.returnPressed.connect(self.perform_search)
         widget.clear_btn.clicked.connect(self.clear_search)
+        self.refresh_index_btn.clicked.connect(self._on_refresh_index_clicked)
         self.search_all_radio.toggled.connect(self.update_search_field_checkboxes)
         self.search_strict_radio.toggled.connect(self.update_search_field_checkboxes)
         self.more_options_btn.toggled.connect(self._on_more_options_toggled)
