@@ -434,13 +434,12 @@ class TestIsFullyCovered:
             conn.execute("DROP TABLE indexed_dirs")
         assert index.is_fully_covered([('', str(cf_root))], []) is False
 
-    def test_new_job_in_existing_po_container_is_not_covered(self, tmp_path):
-        # A customer directory's own mtime only reflects changes to its
-        # *direct* children -- adding a job folder inside an already-indexed
-        # PO-container subdirectory changes that container's mtime, not the
-        # customer dir's. is_fully_covered() must check previously-recorded
-        # containers too, not just the customer-level indexed_dirs row
-        # (CodeRabbit finding, PR #305 independent review).
+    def test_new_job_in_existing_po_container_is_accepted_as_stale(self, tmp_path):
+        """is_fully_covered() deliberately no longer re-verifies a previously
+        -indexed container's mtime (see its own docstring on the
+        performance trade-off this accepts) -- a job added inside an
+        already-indexed PO container is invisible to this check until the
+        next background index pass or manual rebuild, not caught live."""
         cf_root = tmp_path / 'customer_files'
         customer_path = cf_root / 'Acme'
         po_dir = customer_path / 'job documents' / 'PO-1001'
@@ -452,53 +451,24 @@ class TestIsFullyCovered:
         assert index.is_fully_covered([('', str(cf_root))], []) is True
 
         # A new job shows up inside the existing PO-1001 container after the
-        # last index run -- customer_path itself is untouched.
+        # last index run -- still reports covered (accepted staleness).
         (po_dir / '22222_NewShaft').mkdir(parents=True)
-        assert index.is_fully_covered([('', str(cf_root))], []) is False
+        assert index.is_fully_covered([('', str(cf_root))], []) is True
 
-    def test_new_job_in_initially_empty_po_container_is_not_covered(self, tmp_path):
-        # CodeRabbit finding on PR #316: update() used to derive container_dirs
-        # only from *found* jobs' ancestor paths, so a PO folder that matched
-        # the naming convention but held zero jobs at index time was never
-        # recorded in indexed_dirs at all. A job created in it afterward left
-        # is_fully_covered() with no row to compare a changed mtime against,
-        # so it kept trusting a zero-result search. find_job_folders() now
-        # reports every examined PO container via its `containers` out-param,
-        # whether or not it currently holds any jobs.
+    def test_new_customer_with_no_indexed_dirs_row_at_all_is_not_covered(self, tmp_path):
+        """The accepted-staleness trade-off only applies to a container
+        that was indexed at *some* point -- a customer with literally no
+        indexed_dirs row yet (never scanned) must still report not
+        covered, or a zero-result search for a customer added since the
+        app launched would silently never be found."""
         cf_root = tmp_path / 'customer_files'
-        customer_path = cf_root / 'Acme'
-        po_dir = customer_path / 'job documents' / 'PO-1001'
-        po_dir.mkdir(parents=True)  # PO folder exists but is empty
-
-        ctx = _make_app_context('{customer}/job documents/PO-{po_number}/{job_folder}')
+        (cf_root / 'Acme' / '12345_Bracket').mkdir(parents=True)
+        ctx = _make_app_context()
         index = _make_index(tmp_path)
         index.update(cf_dirs=[('', str(cf_root))], bp_dirs=[], app_context=ctx)
         assert index.is_fully_covered([('', str(cf_root))], []) is True
 
-        # A job is created inside the previously-empty PO-1001 container.
-        (po_dir / '22222_NewShaft').mkdir(parents=True)
-        assert index.is_fully_covered([('', str(cf_root))], []) is False
-
-    def test_new_job_in_po_container_missing_its_subdir_is_not_covered(self, tmp_path):
-        # CodeRabbit finding on PR #316 (a gap in the fix directly above): the
-        # prior fix only appended po_path to `containers` *after* confirming
-        # sub_path exists. For a structure with a literal subdirectory between
-        # the PO folder and {job_folder} (post_po non-empty, e.g. "job
-        # documents"), a PO folder that exists but doesn't have that
-        # subdirectory yet (truly empty, not even the container dir) was never
-        # recorded at all -- not just stale, invisible to is_fully_covered().
-        cf_root = tmp_path / 'customer_files'
-        customer_path = cf_root / 'Acme'
-        po_dir = customer_path / 'PO-1001'
-        po_dir.mkdir(parents=True)  # PO-1001 exists but has no "job documents" yet
-
-        ctx = _make_app_context('{customer}/PO-{po_number}/job documents/{job_folder}')
-        index = _make_index(tmp_path)
-        index.update(cf_dirs=[('', str(cf_root))], bp_dirs=[], app_context=ctx)
-        assert index.is_fully_covered([('', str(cf_root))], []) is True
-
-        # "job documents" is created inside PO-1001, with a job inside it.
-        (po_dir / 'job documents' / '22222_NewShaft').mkdir(parents=True)
+        (cf_root / 'NewCo' / '99999_Widget').mkdir(parents=True)
         assert index.is_fully_covered([('', str(cf_root))], []) is False
 
 
@@ -914,7 +884,16 @@ class TestUpdateHandlesMixedPathSeparators:
         assert [r['job_number'] for r in results] == ['22222']
 
     @pytest.mark.skipif(os.name != 'nt', reason="Windows-only, see class docstring")
-    def test_is_fully_covered_does_not_falsely_trust_stale_data(self, tmp_path):
+    def test_is_fully_covered_with_mixed_separators_does_not_crash_or_misreport(self, tmp_path):
+        """is_fully_covered() no longer does any container-level LIKE-prefix
+        matching at all (see its own docstring on the accepted-staleness
+        trade-off) -- the mixed-separator bug this test originally guarded
+        against (a stale prefix match silently never comparing a changed
+        container's mtime) has no equivalent mechanism left to have that
+        bug. What's left to prove: a forward-slash base_dir still resolves
+        to the same normalized customer_path recorded at index time, so
+        this doesn't regress to "not covered" (missing the row) either.
+        """
         cf_root = tmp_path / 'customer_files'
         customer_path = cf_root / 'Acme'
         (customer_path / 'job documents' / '11111_First').mkdir(parents=True)
@@ -926,7 +905,7 @@ class TestUpdateHandlesMixedPathSeparators:
 
         (customer_path / 'job documents' / '22222_Second').mkdir(parents=True)
 
-        assert index.is_fully_covered(cf_dirs=[('', base_dir)], bp_dirs=[]) is False
+        assert index.is_fully_covered(cf_dirs=[('', base_dir)], bp_dirs=[]) is True
 
 
 class TestUpdateNormalizesBlueprintCleanupPaths:

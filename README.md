@@ -296,6 +296,11 @@ The **Search** tab provides powerful search capabilities:
 - Two search modes:
   - **Search All Folders** (Legacy mode) — full recursive search; handles inconsistent folder structures from legacy files; slower but comprehensive
   - **Strict Format** (Faster) — only searches properly formatted job folders; filter by specific fields (customer, job #, description, drawings)
+- Strict Format searches use a background-built SQLite index for speed. A zero-result search trusts the
+  index rather than re-verifying every customer/blueprint folder against disk (which previously cost
+  multiple seconds on a large network share) — a job or blueprint file added since the last background
+  index pass (once per launch) won't show up in search until the next pass or a manual **Rebuild Search
+  Index** (Tools menu).
 - Click column headers to sort results
 - Double-click a result to open the job folder
 - Right-click for context menu (copy path, open location, print)
