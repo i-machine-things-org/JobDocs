@@ -313,13 +313,16 @@ The **Search** tab provides powerful search capabilities:
 - **Secondary Search Locations** — configure any number of extra, read-only reference folders in
   Settings (e.g. a CAM files share, a posted NC code share). The Job Contents panel shows the newest
   file *anywhere under* each configured location (including subfolders — these are searched recursively,
-  not just their top level) whose name contains the typed search term and/or the selected job's own
-  drawing/part numbers, labeled `[Location Name] filename`. This runs for the search term itself, not
-  only a selected job's drawings — so a part number with no matching (or no currently Active) JobBOSS
-  job still surfaces its CAM/posted-code file even when the job search finds zero results. These are
-  looked up live (never indexed) and are strictly view/print only — never linked, copied, or written
-  anywhere, regardless of the Link Type setting used for blueprints. A pasted path wrapped in quotes
-  (Explorer's "Copy as path") or a `file://` URI is cleaned up automatically.
+  not just their top level) whose name contains the typed search term, the selected job's own
+  drawing/part numbers, or a dash-separated part number found in its description (e.g. "lever arm
+  198-D-M49A"), labeled `[Location Name] filename`. This runs for the search term itself, not only a
+  selected job's drawings — so a part number with no matching (or no currently Active) JobBOSS job still
+  surfaces its CAM/posted-code file even when the job search finds zero results. These are strictly
+  view/print only — never linked, copied, or written anywhere, regardless of the Link Type setting used
+  for blueprints. A pasted path wrapped in quotes (Explorer's "Copy as path") or a `file://` URI is
+  cleaned up automatically. Indexed by the same background indexer that indexes jobs and blueprints for
+  fast lookups on a large share; falls back to a live scan for a location the index hasn't caught up on
+  yet (e.g. right after adding it, or before the first index pass completes after launch).
 
 ## File Structure
 

@@ -3,6 +3,7 @@
 import os
 import shutil
 import sqlite3
+import time
 
 import pytest
 
@@ -1074,3 +1075,174 @@ class TestMigrationToV6ReparsesJobFolders:
             kinds = [row[0] for row in conn.execute("SELECT kind FROM indexed_dirs")]
         assert version == 6
         assert kinds == ['bp']
+
+
+class TestUpdateSecondary:
+    """update_secondary() indexes every file under each configured
+    Secondary Search Location recursively, as one staleness unit per root
+    -- mirrors bp_files' per-customer recursive indexing shape, but there
+    is no customer concept here, just a root to walk in full."""
+
+    def test_indexes_files_in_nested_subfolders(self, tmp_path):
+        root = tmp_path / 'CAM Files'
+        nested = root / 'Acme' / '2026'
+        nested.mkdir(parents=True)
+        (nested / '198-D-M49A.mcam').write_text('x')
+        index = _make_index(tmp_path)
+
+        index.update_secondary([('CAM Files', str(root))])
+
+        with sqlite3.connect(str(index._db_path)) as conn:
+            rows = conn.execute("SELECT filename, dir_path FROM secondary_files").fetchall()
+        assert len(rows) == 1
+        assert rows[0][0] == '198-D-M49A.mcam'
+
+    def test_skips_reindexing_a_root_marked_fresh(self, tmp_path):
+        """A root confirmed unchanged since its last successful index pass
+        (indexed_at in the future, simulating "just indexed") must not be
+        re-walked -- proven by a file added afterward not showing up."""
+        root = tmp_path / 'CAM Files'
+        root.mkdir()
+        (root / 'a.mcam').write_text('x')
+        index = _make_index(tmp_path)
+        index.update_secondary([('CAM Files', str(root))])
+
+        with sqlite3.connect(str(index._db_path)) as conn:
+            conn.execute(
+                "UPDATE indexed_dirs SET indexed_at = ? WHERE kind='sec'",
+                (time.time() + 1000,),
+            )
+        (root / 'b.mcam').write_text('y')
+        index.update_secondary([('CAM Files', str(root))])
+
+        with sqlite3.connect(str(index._db_path)) as conn:
+            count = conn.execute("SELECT COUNT(*) FROM secondary_files").fetchone()[0]
+        assert count == 1, "a root marked fresh must not be re-walked"
+
+    def test_purges_rows_for_a_location_no_longer_configured(self, tmp_path):
+        root = tmp_path / 'CAM Files'
+        root.mkdir()
+        (root / 'a.mcam').write_text('x')
+        index = _make_index(tmp_path)
+        index.update_secondary([('CAM Files', str(root))])
+        with sqlite3.connect(str(index._db_path)) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM secondary_files").fetchone()[0] == 1
+
+        index.update_secondary([])
+
+        with sqlite3.connect(str(index._db_path)) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM secondary_files").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM indexed_dirs WHERE kind='sec'").fetchone()[0] == 0
+
+    def test_missing_root_is_skipped_without_raising(self, tmp_path):
+        index = _make_index(tmp_path)
+
+        index.update_secondary([('Missing', str(tmp_path / 'does_not_exist'))])
+
+        with sqlite3.connect(str(index._db_path)) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM secondary_files").fetchone()[0] == 0
+
+    def test_cancelled_mid_walk_leaves_no_partial_rows(self, tmp_path):
+        root = tmp_path / 'CAM Files'
+        root.mkdir()
+        (root / 'a.mcam').write_text('x')
+        (root / 'b.mcam').write_text('y')
+        index = _make_index(tmp_path)
+
+        index.update_secondary([('CAM Files', str(root))], cancelled=lambda: True)
+
+        with sqlite3.connect(str(index._db_path)) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM secondary_files").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM indexed_dirs WHERE kind='sec'").fetchone()[0] == 0
+
+
+class TestIsSecondaryRootFresh:
+    def test_false_when_never_indexed(self, tmp_path):
+        root = tmp_path / 'CAM Files'
+        root.mkdir()
+        index = _make_index(tmp_path)
+
+        assert index.is_secondary_root_fresh(str(root)) is False
+
+    def test_true_right_after_indexing(self, tmp_path):
+        root = tmp_path / 'CAM Files'
+        root.mkdir()
+        index = _make_index(tmp_path)
+        index.update_secondary([('CAM Files', str(root))])
+
+        assert index.is_secondary_root_fresh(str(root)) is True
+
+    def test_false_after_root_modified_since_indexing(self, tmp_path):
+        root = tmp_path / 'CAM Files'
+        root.mkdir()
+        index = _make_index(tmp_path)
+        index.update_secondary([('CAM Files', str(root))])
+
+        (root / 'new_subfolder').mkdir()  # changes root's own mtime
+
+        assert index.is_secondary_root_fresh(str(root)) is False
+
+
+class TestFindSecondaryFile:
+    def _index_with_files(self, tmp_path, *filenames):
+        root = tmp_path / 'CAM Files'
+        root.mkdir()
+        index = _make_index(tmp_path)
+        for i, name in enumerate(filenames):
+            (root / name).write_text('x')
+            os.utime(root / name, (time.time() + i, time.time() + i))
+        index.update_secondary([('CAM Files', str(root))])
+        return index, str(root)
+
+    def test_matches_case_insensitively(self, tmp_path):
+        index, root = self._index_with_files(tmp_path, 'dwg-a.mcam')
+
+        path = index.find_secondary_file(['DWG-A'], root)
+
+        assert path == os.path.join(root, 'dwg-a.mcam')
+
+    def test_returns_newest_matching_file(self, tmp_path):
+        index, root = self._index_with_files(tmp_path, '198-D-M49A_RevA.mcam', '198-D-M49A_RevB.mcam')
+
+        path = index.find_secondary_file(['198-D-M49A'], root)
+
+        assert path == os.path.join(root, '198-D-M49A_RevB.mcam')
+
+    def test_no_match_returns_none(self, tmp_path):
+        index, root = self._index_with_files(tmp_path, 'unrelated.mcam')
+
+        assert index.find_secondary_file(['198-D-M49A'], root) is None
+
+    def test_scoped_to_the_given_root_only(self, tmp_path):
+        root_a = tmp_path / 'CAM Files'
+        root_b = tmp_path / 'Posted Code'
+        root_a.mkdir()
+        root_b.mkdir()
+        (root_a / 'match.mcam').write_text('x')
+        (root_b / 'match.nc').write_text('x')
+        index = _make_index(tmp_path)
+        index.update_secondary([('CAM Files', str(root_a)), ('Posted Code', str(root_b))])
+
+        path = index.find_secondary_file(['match'], str(root_a))
+
+        assert path == os.path.join(str(root_a), 'match.mcam')
+
+    def test_blank_terms_returns_none_without_querying(self, tmp_path):
+        index, root = self._index_with_files(tmp_path, 'anything.mcam')
+
+        assert index.find_secondary_file([], root) is None
+
+
+class TestClearAllWipesSecondaryFiles:
+    def test_clear_all_wipes_secondary_files_and_their_indexed_dirs_rows(self, tmp_path):
+        root = tmp_path / 'CAM Files'
+        root.mkdir()
+        (root / 'a.mcam').write_text('x')
+        index = _make_index(tmp_path)
+        index.update_secondary([('CAM Files', str(root))])
+
+        index.clear_all()
+
+        with sqlite3.connect(str(index._db_path)) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM secondary_files").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM indexed_dirs WHERE kind='sec'").fetchone()[0] == 0

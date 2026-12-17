@@ -10,6 +10,7 @@ indexed, linked, or copied).
 """
 
 import os
+import sqlite3
 import time
 from contextlib import contextmanager
 from datetime import datetime
@@ -20,7 +21,7 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QApplication, QTreeWidget, QTreeWidgetItem
 
 from core.app_context import AppContext
-from modules.search.module import SearchModule
+from modules.search.module import SearchModule, _extract_dashed_tokens
 
 _QAPP = QApplication.instance() or QApplication([])
 
@@ -465,6 +466,11 @@ class TestSearchFromIndexRefreshesSecondaryMatchesWithNoSelection:
              'po_number': '', 'description': '', 'drawings': [], 'path': str(tmp_path / 'job')},
         ]
         module._index.search_quotes.return_value = []
+        # Force the secondary-location lookup's own fallback path (not
+        # under test here -- see TestFindSecondaryMatchInIndex below for
+        # that) so this test exercises the real file on disk rather than
+        # a MagicMock's own truthy default return value.
+        module._index.is_secondary_root_fresh.return_value = False
 
         result = module._search_from_index('50-02126', True, True, True, True, False)
 
@@ -472,3 +478,122 @@ class TestSearchFromIndexRefreshesSecondaryMatchesWithNoSelection:
         root = module.folder_tree.invisibleRootItem()
         names = [root.child(i).text(0) for i in range(root.childCount())]
         assert '[CAM Files] 50-02126 Rev A.mcam' in names
+
+
+class TestFindSecondaryMatchInIndex:
+    """_find_secondary_match_in_index() is the fast path _find_secondary_matches()
+    tries first -- only trusted when is_secondary_root_fresh() confirms the
+    index has actually caught up for that root (see that method's own
+    docstring for why "not fresh" and "confirmed no match" must both fall
+    through to a live scan, not just the latter)."""
+
+    def test_uses_the_index_when_root_is_fresh(self, tmp_path):
+        module = _make_bare_module(_context(tmp_path, {}))
+        module._index = MagicMock()
+        module._index.is_secondary_root_fresh.return_value = True
+        module._index.find_secondary_file.return_value = '/indexed/match.nc'
+
+        result = module._find_secondary_match_in_index(['27173'], '/some/root')
+
+        assert result == '/indexed/match.nc'
+        module._index.find_secondary_file.assert_called_once_with(['27173'], '/some/root')
+
+    def test_returns_none_when_root_is_not_fresh(self, tmp_path):
+        module = _make_bare_module(_context(tmp_path, {}))
+        module._index = MagicMock()
+        module._index.is_secondary_root_fresh.return_value = False
+
+        result = module._find_secondary_match_in_index(['27173'], '/some/root')
+
+        assert result is None
+        module._index.find_secondary_file.assert_not_called()
+
+    def test_returns_none_when_index_is_unavailable(self, tmp_path):
+        module = _make_bare_module(_context(tmp_path, {}))
+        module._index = None
+
+        assert module._find_secondary_match_in_index(['27173'], '/some/root') is None
+
+    def test_returns_none_on_query_failure_instead_of_raising(self, tmp_path):
+        module = _make_bare_module(_context(tmp_path, {}))
+        module._index = MagicMock()
+        module._index.is_secondary_root_fresh.side_effect = sqlite3.Error("database is locked")
+
+        assert module._find_secondary_match_in_index(['27173'], '/some/root') is None
+
+
+class TestFindSecondaryMatchesUsesIndexWhenFresh:
+    def test_uses_indexed_result_instead_of_scanning_disk(self, tmp_path):
+        """The configured root exists (so _get_secondary_locations() keeps
+        it) but is otherwise empty -- a live-scan fallback would find
+        nothing here, so a returned match proves the (mocked) fresh index
+        path was actually taken, not the live scan."""
+        settings = {'secondary_search_locations': [{'label': 'CAM Files', 'path': str(tmp_path)}]}
+        module = _make_bare_module(_context(tmp_path, settings))
+        module._index = MagicMock()
+        module._index.is_secondary_root_fresh.return_value = True
+        module._index.find_secondary_file.return_value = str(tmp_path / 'indexed_only.mcam')
+
+        matches = module._find_secondary_matches(['27173'])
+
+        assert matches == [('CAM Files', str(tmp_path / 'indexed_only.mcam'))]
+
+    def test_falls_back_to_live_scan_when_root_not_fresh(self, tmp_path):
+        cam_dir = tmp_path / 'CAM Files'
+        cam_dir.mkdir()
+        (cam_dir / '27173_RevA.nc').write_text('x')
+        settings = {'secondary_search_locations': [{'label': 'CAM Files', 'path': str(cam_dir)}]}
+        module = _make_bare_module(_context(tmp_path, settings))
+        module._index = MagicMock()
+        module._index.is_secondary_root_fresh.return_value = False
+
+        matches = module._find_secondary_matches(['27173'])
+
+        assert matches == [('CAM Files', str(cam_dir / '27173_RevA.nc'))]
+        module._index.find_secondary_file.assert_not_called()
+
+
+class TestExtractDashedTokens:
+    """core.search_index._parse_job_folder()'s drawings extraction only
+    fires when the folder name itself encodes a drawing segment behind an
+    underscore -- a job named just "<job_number>_<description>" gets an
+    empty drawings list even when the part number is sitting in the free-
+    text description (e.g. "lever arm 198-D-M49A"), so searching by job
+    number instead of by the part number itself found no secondary-location
+    match at all (user report)."""
+
+    def test_extracts_a_dash_separated_token(self):
+        assert _extract_dashed_tokens('lever arm 198-d-m49a') == ['198-d-m49a']
+
+    def test_no_dashes_returns_nothing(self):
+        assert _extract_dashed_tokens('lever arm bracket') == []
+
+    def test_blank_description_returns_nothing(self):
+        assert _extract_dashed_tokens('') == []
+
+    def test_multiple_tokens_all_extracted(self):
+        assert _extract_dashed_tokens('DWG-A and DWG-B') == ['DWG-A', 'DWG-B']
+
+
+class TestOnResultSelectedUsesDashedTokensFromDescription:
+    def test_description_part_number_feeds_the_secondary_lookup(self, tmp_path):
+        cam_dir = tmp_path / 'CAM Files'
+        cam_dir.mkdir()
+        (cam_dir / '198-D-M49AA Rev 3.mcam').write_text('x')
+        settings = {'secondary_search_locations': [{'label': 'CAM Files', 'path': str(cam_dir)}]}
+        module = _make_bare_module(_context(tmp_path, settings))
+        module.folder_tree = QTreeWidget()
+        module.file_preview = None
+        module._last_search_term = ''
+        job_path = tmp_path / 'job'
+        job_path.mkdir()
+        module.search_results = [{
+            'path': str(job_path), 'drawings': [], 'description': 'lever arm 198-d-m49a',
+            'customer': 'Acme', 'job_number': '28441',
+        }]
+
+        module._on_result_selected(0)
+
+        root = module.folder_tree.invisibleRootItem()
+        names = [root.child(i).text(0) for i in range(root.childCount())]
+        assert '[CAM Files] 198-D-M49AA Rev 3.mcam' in names

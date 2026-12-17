@@ -95,6 +95,37 @@ def _is_hidden_file(full_path: str, name: str) -> bool:
     return False
 
 
+# A dash-separated alphanumeric token (e.g. "198-D-M49A"), two or more
+# groups -- see _extract_dashed_tokens()'s docstring.
+_DASHED_TOKEN_RE = re.compile(r'\b[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+\b')
+
+
+def _extract_dashed_tokens(text: str) -> List[str]:
+    """Pull dash-separated alphanumeric tokens (e.g. "198-D-M49A") out of
+    free text such as a job's Description field, as extra candidates for
+    _find_secondary_matches().
+
+    core.search_index._parse_job_folder()'s own drawings extraction only
+    fires when the folder name itself encodes a drawing segment behind an
+    underscore (e.g. "12345_Desc_DWG-A") -- a job whose folder is just
+    "<job_number>_<description>" with no such segment gets an empty
+    drawings list, even when the part number is right there in the
+    description text (e.g. "lever arm 198-D-M49A"), so a Secondary Search
+    Location lookup keyed only on drawings/the raw search term never
+    fired for it when searching by job number instead of by the part
+    number itself (user report).
+
+    Deliberately narrow and feature-local: this only feeds extra needles
+    into this module's own secondary-location lookup. It does not touch
+    _parse_job_folder()'s stored 'drawings' field, which blueprint
+    auto-linking and Job Report drawing lookups also depend on and which
+    has its own long-standing (and differently-behaved) dash-splitting
+    convention -- rewriting that is a separate, much larger change with
+    its own existing test coverage this must not risk regressing.
+    """
+    return _DASHED_TOKEN_RE.findall(text)
+
+
 class SearchWorker(QThread):
     """Background worker for performing searches without blocking UI"""
 
@@ -433,13 +464,17 @@ class IndexWorker(QThread):
     result = pyqtSignal(int)  # emits job count when done
     clear_failed = pyqtSignal(str)  # emits a user-facing message if clear_first's clear_all() didn't succeed
 
-    def __init__(self, index: SearchIndex, cf_dirs, bp_dirs, app_context, clear_first: bool = False):
+    def __init__(
+        self, index: SearchIndex, cf_dirs, bp_dirs, app_context,
+        clear_first: bool = False, secondary_locations=(),
+    ):
         super().__init__()
         self._index = index
         self._cf_dirs = cf_dirs
         self._bp_dirs = bp_dirs
         self._app_context = app_context
         self._clear_first = clear_first
+        self._secondary_locations = secondary_locations
         self._cancelled = False
 
     def cancel(self):
@@ -464,6 +499,11 @@ class IndexWorker(QThread):
             self._cf_dirs,
             self._bp_dirs,
             self._app_context,
+            progress=self.progress.emit,
+            cancelled=lambda: self._cancelled,
+        )
+        self._index.update_secondary(
+            self._secondary_locations,
             progress=self.progress.emit,
             cancelled=lambda: self._cancelled,
         )
@@ -784,11 +824,15 @@ class SearchModule(BaseModule):
 
         cf_dirs = self._get_customer_files_dirs()
         bp_dirs = self._get_blueprint_dirs()
+        secondary_locations = self._get_secondary_locations()
 
-        if not cf_dirs and not bp_dirs:
+        if not cf_dirs and not bp_dirs and not secondary_locations:
             return
 
-        self._index_worker = IndexWorker(self._index, cf_dirs, bp_dirs, self.app_context, clear_first=rebuild)
+        self._index_worker = IndexWorker(
+            self._index, cf_dirs, bp_dirs, self.app_context,
+            clear_first=rebuild, secondary_locations=secondary_locations,
+        )
         self._index_worker.progress.connect(self._on_index_progress)
         self._index_worker.result.connect(self._on_index_result)
         self._index_worker.clear_failed.connect(self._on_index_clear_failed)
@@ -1641,49 +1685,80 @@ class SearchModule(BaseModule):
         somewhere in the filename" convention SearchIndex.find_blueprint_pdf()
         uses for blueprints.
 
-        Recursive, not a single-level listing: these locations are
-        real-world CNC shares (e.g. CAM files/posted code organized into
-        per-job or per-customer subfolders), not flat directories -- a
-        shallow scan silently found nothing for any match living one level
-        deeper. os.walk()'s default followlinks=False means a symlink/
-        junction loop can't send this into an infinite walk.
-
-        Read-only: this is a live directory walk, never indexed, and the
-        result is only ever offered for viewing/printing -- never linked
-        or copied anywhere. onerror logs a walk failure instead of
-        silently dropping it (CODING_NOTES: os.walk needs an onerror
-        callback; wrap directory scans in OSError handlers).
+        Tries the SQLite index first (populated by the same background
+        IndexWorker that indexes jobs/blueprints -- see
+        SearchIndex.update_secondary()): a live recursive os.walk() per
+        selected row/search was the original implementation, correct but
+        slow on a real network share with years of accumulated files
+        (user report). Falls back to a live scan of just that one root
+        when the index hasn't caught up yet for it (never indexed, or
+        modified since -- see is_secondary_root_fresh()'s docstring) or
+        the index is unavailable, so results aren't simply empty before
+        the first post-launch index pass completes.
         """
-        needles = [d.strip().lower() for d in drawings if d.strip()]
+        needles = [d.strip() for d in drawings if d.strip()]
         if not needles:
             return []
 
-        def _on_walk_error(exc: OSError) -> None:
-            logger.warning("_find_secondary_matches: walk error: %s", exc)
-
         matches = []
         for label, dir_path in self._get_secondary_locations():
-            newest_path = None
-            newest_mtime = -1.0
-            try:
-                for root, _dirs, files in os.walk(dir_path, onerror=_on_walk_error):
-                    for name in files:
-                        if not any(needle in name.lower() for needle in needles):
-                            continue
-                        full_path = os.path.join(root, name)
-                        try:
-                            mtime = os.path.getmtime(full_path)
-                        except OSError:
-                            continue
-                        if mtime > newest_mtime:
-                            newest_mtime = mtime
-                            newest_path = full_path
-            except OSError as exc:
-                logger.warning("_find_secondary_matches: walk failed for %s: %s", dir_path, exc)
-                continue
-            if newest_path:
-                matches.append((label, newest_path))
+            match_path = self._find_secondary_match_in_index(needles, dir_path)
+            if match_path is None:
+                match_path = self._scan_secondary_location_live(dir_path, needles)
+            if match_path:
+                matches.append((label, match_path))
         return matches
+
+    def _find_secondary_match_in_index(self, needles: List[str], dir_path: str) -> Optional[str]:
+        """Return the indexed match for dir_path, or None if the index is
+        unavailable/unusable here -- including a confirmed no-match, which
+        is indistinguishable from "not indexed" at this call site on
+        purpose (the caller falls back to a live scan either way; a
+        confirmed-empty live scan and a confirmed-empty index query agree,
+        so there's no behavioral difference to preserve)."""
+        if self._index is None:
+            return None
+        try:
+            if not self._index.is_secondary_root_fresh(dir_path):
+                return None
+            return self._index.find_secondary_file(needles, dir_path)
+        except sqlite3.Error as exc:
+            logger.warning("_find_secondary_matches: index query failed for %s: %s", dir_path, exc)
+            return None
+
+    def _scan_secondary_location_live(self, dir_path: str, needles: List[str]) -> Optional[str]:
+        """Live, recursive fallback for a secondary location the index
+        hasn't caught up on yet -- see _find_secondary_matches()'s
+        docstring. os.walk()'s default followlinks=False means a symlink/
+        junction loop can't send this into an infinite walk. onerror logs
+        a walk failure instead of silently dropping it (CODING_NOTES:
+        os.walk needs an onerror callback; wrap directory scans in
+        OSError handlers).
+        """
+        needles_lower = [n.lower() for n in needles]
+
+        def _on_walk_error(exc: OSError) -> None:
+            logger.warning("_scan_secondary_location_live: walk error: %s", exc)
+
+        newest_path = None
+        newest_mtime = -1.0
+        try:
+            for root, _dirs, files in os.walk(dir_path, onerror=_on_walk_error):
+                for name in files:
+                    if not any(needle in name.lower() for needle in needles_lower):
+                        continue
+                    full_path = os.path.join(root, name)
+                    try:
+                        mtime = os.path.getmtime(full_path)
+                    except OSError:
+                        continue
+                    if mtime > newest_mtime:
+                        newest_mtime = mtime
+                        newest_path = full_path
+        except OSError as exc:
+            logger.warning("_scan_secondary_location_live: walk failed for %s: %s", dir_path, exc)
+            return None
+        return newest_path
 
     def _is_within_permitted_roots(self, path: str) -> bool:
         """True if path's canonical location is under a currently non-ITAR
@@ -1827,12 +1902,16 @@ class SearchModule(BaseModule):
         into the same tree as extra top-level entries, labeled with their
         configured location name, rather than living in a separate panel --
         they're still just "things found for this search", same as a job's
-        own folder contents. Looked up by the selected row's own drawings
-        *and* the raw search term together: a part/drawing number typed
-        into Search with no matching (or no currently Active) JobBOSS job
-        has no row to select at all, so the term itself is the only signal
-        available, and omitting it would mean this feature never fires for
-        exactly the case it exists for.
+        own folder contents. Looked up by the selected row's own drawings,
+        any dash-separated token in its description (_extract_dashed_tokens
+        -- a part number with no folder-naming-convention drawing segment
+        of its own still has its part number sitting in free-text
+        description, e.g. "lever arm 198-D-M49A"), *and* the raw search
+        term, all together: a part/drawing number typed into Search with
+        no matching (or no currently Active) JobBOSS job has no row to
+        select at all, so the term itself is the only signal available,
+        and omitting it would mean this feature never fires for exactly
+        the case it exists for.
 
         Guards on folder_tree being built: a real caller can only reach
         this once the Search tab's widget exists (it's wired up as a Qt
@@ -1861,6 +1940,7 @@ class SearchModule(BaseModule):
             else:
                 self._populate_tree_level(self.folder_tree.invisibleRootItem(), path)
             drawings = list(result.get('drawings', []))
+            drawings += _extract_dashed_tokens(result.get('description', ''))
 
         if self._last_search_term:
             drawings = drawings + [self._last_search_term]

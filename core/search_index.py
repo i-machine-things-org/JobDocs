@@ -66,6 +66,15 @@ CREATE TABLE IF NOT EXISTS indexed_dirs (
     PRIMARY KEY (dir_path, prefix, kind)
 );
 
+CREATE TABLE IF NOT EXISTS secondary_files (
+    id          INTEGER PRIMARY KEY,
+    root        TEXT    NOT NULL,
+    filename    TEXT    NOT NULL,
+    dir_path    TEXT    NOT NULL,
+    mtime       REAL    NOT NULL,
+    UNIQUE(root, dir_path, filename)
+);
+
 CREATE INDEX IF NOT EXISTS idx_jobs_number      ON jobs(job_number  COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_jobs_cust        ON jobs(customer    COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_jobs_desc        ON jobs(description COLLATE NOCASE);
@@ -75,6 +84,8 @@ CREATE INDEX IF NOT EXISTS idx_bp_filename      ON bp_files(filename COLLATE NOC
 CREATE INDEX IF NOT EXISTS idx_bp_cust          ON bp_files(customer COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_quotes_name      ON quotes(quote_name COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_quotes_cust      ON quotes(customer   COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_secondary_name   ON secondary_files(filename COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_secondary_root   ON secondary_files(root);
 """
 
 _MIGRATION_V1 = """
@@ -785,6 +796,157 @@ class SearchIndex:
                 logger.error("search_index: operational error during update: %s", exc)
                 raise
 
+    def update_secondary(
+        self,
+        locations: List[Tuple[str, str]],
+        progress: Optional[Callable[[str], None]] = None,
+        cancelled: Optional[Callable[[], bool]] = None,
+    ) -> None:
+        """Incrementally index configured Secondary Search Locations
+        (locations: (label, root_path) pairs, same shape
+        SearchModule._get_secondary_locations() returns).
+
+        Mirrors bp_files' indexing shape (recurse the whole tree, one
+        staleness unit per root) rather than jobs' (one unit per customer
+        subfolder) -- there's no customer concept here, just an arbitrary
+        admin-configured folder to walk in full. indexed_dirs rows use an
+        empty prefix (dir_path alone -- the root's own path -- already
+        uniquely identifies the row; there's no second axis like bp's
+        per-customer prefix to disambiguate). The display label isn't
+        stored here at all: it's resolved from the live
+        'secondary_search_locations' setting at query time, so renaming a
+        location in Settings doesn't require a re-index.
+        """
+
+        def _emit(msg: str) -> None:
+            if progress:
+                progress(msg)
+
+        def _cancelled() -> bool:
+            return bool(cancelled and cancelled())
+
+        roots = {_norm_path(root) for _, root in locations}
+
+        try:
+            with closing(self._connect()) as conn, conn:
+                if roots:
+                    placeholders = ','.join('?' * len(roots))
+                    conn.execute(
+                        f"DELETE FROM secondary_files WHERE root NOT IN ({placeholders})",  # nosec B608  # noqa: S608, E501
+                        tuple(roots),
+                    )
+                    conn.execute(
+                        f"DELETE FROM indexed_dirs WHERE kind='sec' AND dir_path NOT IN ({placeholders})",  # nosec B608  # noqa: S608, E501
+                        tuple(roots),
+                    )
+                else:
+                    conn.execute("DELETE FROM secondary_files")
+                    conn.execute("DELETE FROM indexed_dirs WHERE kind='sec'")
+
+                for root in roots:
+                    if _cancelled():
+                        return
+                    if not os.path.isdir(root):
+                        continue
+                    if not self._is_stale(conn, root, '', 'sec', recursive=True):
+                        continue
+
+                    _emit(f"Indexing {root}…")
+
+                    # Accumulate rows before touching the DB so a cancelled
+                    # walk never leaves this root with zero indexed rows.
+                    new_rows: List[Tuple] = []
+                    completed = False
+                    walk_failed = False
+
+                    def _on_walk_error(err: OSError, _path: str = root) -> None:
+                        nonlocal walk_failed
+                        walk_failed = True
+                        logger.warning("search_index: os.walk(%s): %s", _path, err)
+
+                    try:
+                        for current_dir, _dirs, files in os.walk(root, onerror=_on_walk_error):
+                            if _cancelled():
+                                break
+                            for filename in files:
+                                file_path = os.path.join(current_dir, filename)
+                                try:
+                                    mtime = os.path.getmtime(file_path)
+                                except OSError:
+                                    continue
+                                new_rows.append((root, filename, current_dir, mtime))
+                        else:
+                            completed = True
+                    except OSError as exc:
+                        walk_failed = True
+                        logger.warning("search_index: os.walk(%s): %s", root, exc)
+
+                    completed = completed and not walk_failed
+
+                    if completed:
+                        conn.execute("DELETE FROM secondary_files WHERE root=?", (root,))
+                        conn.executemany(
+                            """INSERT OR REPLACE INTO secondary_files
+                               (root, filename, dir_path, mtime)
+                               VALUES(?,?,?,?)""",
+                            new_rows,
+                        )
+                        self._mark_indexed(conn, root, '', 'sec', recursive=True)
+
+        except sqlite3.OperationalError as exc:
+            if "database is locked" in str(exc).lower():
+                logger.warning("search_index: could not acquire write lock for update_secondary: %s", exc)
+            else:
+                logger.error("search_index: operational error during update_secondary: %s", exc)
+                raise
+
+    def is_secondary_root_fresh(self, root: str) -> bool:
+        """True if `root` has been fully indexed by update_secondary() and
+        is confirmed unchanged since (same recursive mtime check
+        update_secondary() itself uses to decide whether to re-walk).
+
+        False covers both "never indexed yet" and "modified since", same
+        latitude is_fully_covered() gives cf/bp search -- the caller
+        (SearchModule._find_secondary_matches) falls back to a live scan
+        of just this one root when this returns False, rather than
+        showing a stale or empty result while the background indexer
+        hasn't caught up (e.g. right after this location was added in
+        Settings, or before the first post-launch index pass completes).
+        """
+        try:
+            with closing(self._connect(timeout=2.0)) as conn:
+                return not self._is_stale(conn, _norm_path(root), '', 'sec', recursive=True)
+        except sqlite3.Error:
+            return False
+
+    def find_secondary_file(self, terms: List[str], root: str) -> Optional[str]:
+        """Return the path of the newest indexed secondary-location file
+        under `root` whose filename contains any of `terms` as a
+        case-insensitive substring, or None if there's no match.
+
+        Only ever called after is_secondary_root_fresh(root) is True (see
+        that method's docstring) -- an empty result here is trusted as a
+        confirmed no-match, not "not indexed yet".
+        """
+        needles = [t for t in terms if t]
+        if not needles:
+            return None
+        root = _norm_path(root)
+        conditions = []
+        params: list = [root]
+        for term in needles:
+            conditions.append("filename LIKE ? ESCAPE '\\' COLLATE NOCASE")
+            params.append(f'%{_escape_like(term)}%')
+        sql = (
+            "SELECT dir_path, filename FROM secondary_files "  # nosec B608  # noqa: S608
+            f"WHERE root=? AND ({' OR '.join(conditions)}) ORDER BY mtime DESC LIMIT 1"
+        )
+        with closing(self._connect(timeout=5.0)) as conn:
+            row = conn.execute(sql, params).fetchone()
+        if row is None:
+            return None
+        return os.path.join(row['dir_path'], row['filename'])
+
     def clear_all(self) -> bool:
         """Wipe every indexed row, including indexed_dirs's per-directory
         mtime bookkeeping, so the next update() treats every directory as
@@ -805,6 +967,7 @@ class SearchIndex:
                 conn.execute("DELETE FROM jobs")
                 conn.execute("DELETE FROM bp_files")
                 conn.execute("DELETE FROM quotes")
+                conn.execute("DELETE FROM secondary_files")
                 conn.execute("DELETE FROM indexed_dirs")
             return True
         except sqlite3.OperationalError as exc:
