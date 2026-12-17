@@ -13,7 +13,6 @@ import shutil
 import sqlite3
 import sys
 import re
-import ctypes
 import tempfile
 from pathlib import Path
 from datetime import datetime
@@ -33,7 +32,9 @@ from PyQt6 import uic
 from core.base_module import BaseModule
 from core.search_index import SearchIndex, _parse_job_folder
 from shared import jobboss_db as db_integration
-from shared.utils import open_folder, reveal_in_file_manager, get_config_dir, is_reparse_point
+from shared.utils import (
+    open_folder, reveal_in_file_manager, get_config_dir, is_reparse_point, normalize_pasted_path,
+)
 from shared.widgets import print_files_with_dialog
 
 logger = logging.getLogger(__name__)
@@ -80,17 +81,56 @@ def _cleanup_kiosk_view_tmp_dirs() -> None:
 atexit.register(_cleanup_kiosk_view_tmp_dirs)
 
 
-def _is_hidden_file(full_path: str, name: str) -> bool:
-    """Return True if the file/folder should be treated as hidden."""
-    if name.startswith('.'):
+def _is_hidden_dir_entry(entry: 'os.DirEntry') -> bool:
+    """Return True if the os.scandir() entry should be treated as hidden.
+
+    Takes a DirEntry rather than a path so the hidden-attribute check
+    reuses the stat info os.scandir() already retrieved per entry
+    (stat(follow_symlinks=False) on Windows reads cached attributes from
+    the same directory-enumeration call, not a fresh GetFileAttributesW
+    syscall per entry the way a path-based version would need). Measured
+    against a real 371-file customer blueprint folder:
+    GetFileAttributesW-per-entry cost ~1.1s; this costs ~0ms -- see
+    _populate_tree_level()'s docstring.
+    """
+    if entry.name.startswith('.'):
         return True
     try:
-        attrs = ctypes.windll.kernel32.GetFileAttributesW(full_path)
-        if attrs != -1 and (attrs & 0x2):  # FILE_ATTRIBUTE_HIDDEN
-            return True
+        attrs = entry.stat(follow_symlinks=False).st_file_attributes
+        return bool(attrs & 0x2)  # FILE_ATTRIBUTE_HIDDEN
     except (AttributeError, OSError):
-        pass
-    return False
+        return False
+
+
+# A dash-separated alphanumeric token (e.g. "198-D-M49A"), two or more
+# groups -- see _extract_dashed_tokens()'s docstring.
+_DASHED_TOKEN_RE = re.compile(r'\b[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+\b')
+
+
+def _extract_dashed_tokens(text: str) -> List[str]:
+    """Pull dash-separated alphanumeric tokens (e.g. "198-D-M49A") out of
+    free text such as a job's Description field, as extra candidates for
+    _find_secondary_matches().
+
+    core.search_index._parse_job_folder()'s own drawings extraction only
+    fires when the folder name itself encodes a drawing segment behind an
+    underscore (e.g. "12345_Desc_DWG-A") -- a job whose folder is just
+    "<job_number>_<description>" with no such segment gets an empty
+    drawings list, even when the part number is right there in the
+    description text (e.g. "lever arm 198-D-M49A"), so a Secondary Search
+    Location lookup keyed only on drawings/the raw search term never
+    fired for it when searching by job number instead of by the part
+    number itself (user report).
+
+    Deliberately narrow and feature-local: this only feeds extra needles
+    into this module's own secondary-location lookup. It does not touch
+    _parse_job_folder()'s stored 'drawings' field, which blueprint
+    auto-linking and Job Report drawing lookups also depend on and which
+    has its own long-standing (and differently-behaved) dash-splitting
+    convention -- rewriting that is a separate, much larger change with
+    its own existing test coverage this must not risk regressing.
+    """
+    return _DASHED_TOKEN_RE.findall(text)
 
 
 class SearchWorker(QThread):
@@ -431,13 +471,17 @@ class IndexWorker(QThread):
     result = pyqtSignal(int)  # emits job count when done
     clear_failed = pyqtSignal(str)  # emits a user-facing message if clear_first's clear_all() didn't succeed
 
-    def __init__(self, index: SearchIndex, cf_dirs, bp_dirs, app_context, clear_first: bool = False):
+    def __init__(
+        self, index: SearchIndex, cf_dirs, bp_dirs, app_context,
+        clear_first: bool = False, secondary_locations=(),
+    ):
         super().__init__()
         self._index = index
         self._cf_dirs = cf_dirs
         self._bp_dirs = bp_dirs
         self._app_context = app_context
         self._clear_first = clear_first
+        self._secondary_locations = secondary_locations
         self._cancelled = False
 
     def cancel(self):
@@ -462,6 +506,11 @@ class IndexWorker(QThread):
             self._cf_dirs,
             self._bp_dirs,
             self._app_context,
+            progress=self.progress.emit,
+            cancelled=lambda: self._cancelled,
+        )
+        self._index.update_secondary(
+            self._secondary_locations,
             progress=self.progress.emit,
             cancelled=lambda: self._cancelled,
         )
@@ -671,6 +720,12 @@ class SearchModule(BaseModule):
     """Module for searching jobs across customer directories"""
 
     _PLACEHOLDER_ROLE = Qt.ItemDataRole.UserRole + 1
+    # Marks a folder-tree item as a secondary-location match (see
+    # _find_secondary_matches) rather than a real job-folder entry, so
+    # _show_file_context_menu() can withhold "Blueprints Path" for it --
+    # that action hard-links the file, and secondary locations are
+    # strictly read-only.
+    _SECONDARY_MATCH_ROLE = Qt.ItemDataRole.UserRole + 2
 
     def __init__(self):
         super().__init__()
@@ -715,6 +770,13 @@ class SearchModule(BaseModule):
         # review). That fetch can't be cancelled, so its delivery runs this
         # term instead of being dropped.
         self._pending_active_search: Optional[Tuple[int, str]] = None
+        # The term _execute_search() last actually ran, fed into
+        # _find_secondary_matches() alongside the selected row's own
+        # drawings (if any) -- a part/drawing number with no matching (or
+        # no currently Active) JobBOSS job still has no row to select at
+        # all, and would otherwise never trigger a secondary-location
+        # lookup. See _refresh_secondary_matches().
+        self._last_search_term: str = ''
 
         # Widget references
         self.search_edit = None
@@ -769,11 +831,15 @@ class SearchModule(BaseModule):
 
         cf_dirs = self._get_customer_files_dirs()
         bp_dirs = self._get_blueprint_dirs()
+        secondary_locations = self._get_secondary_locations()
 
-        if not cf_dirs and not bp_dirs:
+        if not cf_dirs and not bp_dirs and not secondary_locations:
             return
 
-        self._index_worker = IndexWorker(self._index, cf_dirs, bp_dirs, self.app_context, clear_first=rebuild)
+        self._index_worker = IndexWorker(
+            self._index, cf_dirs, bp_dirs, self.app_context,
+            clear_first=rebuild, secondary_locations=secondary_locations,
+        )
         self._index_worker.progress.connect(self._on_index_progress)
         self._index_worker.result.connect(self._on_index_result)
         self._index_worker.clear_failed.connect(self._on_index_clear_failed)
@@ -838,6 +904,25 @@ class SearchModule(BaseModule):
         if self.search_status_label and not (self._worker and self._worker.isRunning()):
             self.search_status_label.setText(f"Index ready — {job_count} jobs")
 
+    def _on_refresh_index_clicked(self):
+        """Search tab's "Refresh Index" button -- the incremental update
+        (start_indexer(), not rebuild_search_index()'s full clear+rescan):
+        only directories that are actually stale get re-walked (same
+        staleness checks the once-per-launch background pass already
+        uses), so this is cheap when nothing's changed and still picks up
+        a file added since then. Exists because is_fully_covered() no
+        longer re-verifies that live on every search (see its own
+        docstring) -- a zero-result search now trusts the index until the
+        next launch or an explicit refresh/rebuild, so this button is the
+        user-facing "no, really, check now" action for that trade-off, not
+        just a Tools-menu afterthought for suspected corruption the way
+        Rebuild Search Index is. Progress/completion text comes from the
+        same _on_index_progress()/_on_index_result() signal handlers
+        start_indexer() already wires up; start_indexer() itself is a
+        no-op if a worker is already running, so a repeat click is safe.
+        """
+        self.start_indexer()
+
     def get_widget(self) -> QWidget:
         if self._widget is None:
             self._widget = self._create_widget()
@@ -869,6 +954,7 @@ class SearchModule(BaseModule):
         self.more_options_content = widget.more_options_content
         self.search_btn = widget.search_btn
         self.cancel_btn = widget.cancel_btn
+        self.refresh_index_btn = widget.refresh_index_btn
 
         # Keep criteria group compact, let results group expand
         widget.layout().setStretchFactor(widget.searchCriteriaGroup, 0)
@@ -881,7 +967,7 @@ class SearchModule(BaseModule):
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.addWidget(self.search_table)
 
-        folder_group = QGroupBox("Folder Contents")
+        folder_group = QGroupBox("Job Contents")
         folder_layout = QVBoxLayout()
         folder_layout.setContentsMargins(5, 5, 5, 5)
         self.folder_tree = QTreeWidget()
@@ -929,6 +1015,7 @@ class SearchModule(BaseModule):
         self.cancel_btn.clicked.connect(self.cancel_search)
         self.search_edit.returnPressed.connect(self.perform_search)
         widget.clear_btn.clicked.connect(self.clear_search)
+        self.refresh_index_btn.clicked.connect(self._on_refresh_index_clicked)
         self.search_all_radio.toggled.connect(self.update_search_field_checkboxes)
         self.search_strict_radio.toggled.connect(self.update_search_field_checkboxes)
         self.more_options_btn.toggled.connect(self._on_more_options_toggled)
@@ -1144,6 +1231,7 @@ class SearchModule(BaseModule):
         disabled it already, and the index-query path below never disables
         it at all -- nothing else would re-enable it in that case.
         """
+        self._last_search_term = search_term
         self.search_btn.setEnabled(True)
 
         self.search_table.setRowCount(0)
@@ -1204,6 +1292,11 @@ class SearchModule(BaseModule):
                 and self._index.is_fully_covered(customer_dirs, bp_dirs)
             ):
                 self.search_status_label.setText("Found 0 result(s)")
+                # No row exists to select, so the itemSelectionChanged
+                # signal driving _on_result_selected() never fires on its
+                # own -- but a secondary-location match for the typed term
+                # can still exist even with zero JobBOSS/folder results.
+                self._on_result_selected(-1)
                 return
 
         # --- Fallback: live filesystem walk ---
@@ -1271,6 +1364,12 @@ class SearchModule(BaseModule):
         self.search_results = results
         self._apply_sort()
         self.search_status_label.setText(f"Found {len(results)} result(s)")
+        # _apply_sort() here never restores a selection (no selected_path
+        # passed -- this is a fresh search), so itemSelectionChanged never
+        # fires on its own; refresh secondary-location matches for the
+        # typed term directly, same as the zero-result path above.
+        if self.search_table is not None:
+            self._on_result_selected(self.search_table.currentRow())
         return True
 
     def _passes_active_filter(self, result: Dict[str, Any]) -> bool:
@@ -1483,6 +1582,15 @@ class SearchModule(BaseModule):
         )
 
         self._apply_sort(selected_path=selected_path)
+        # _rebuild_table() only fires itemSelectionChanged (and so
+        # _on_result_selected()) when a prior selection is actually
+        # restored. When it isn't -- no prior selection, or that result
+        # dropped out of the rebuilt list -- nothing re-selects a row, so
+        # refresh explicitly; this is what surfaces a secondary-location
+        # match for the typed term when this (fallback filesystem) search
+        # finds zero job-folder results at all. Harmless no-op duplicate
+        # work on the path where a selection *was* just restored.
+        self._on_result_selected(self.search_table.currentRow())
 
         self.search_progress.hide()
         self.search_btn.setEnabled(True)
@@ -1531,6 +1639,7 @@ class SearchModule(BaseModule):
         self.search_edit.clear()
         self.search_table.setRowCount(0)
         self.search_results.clear()
+        self._last_search_term = ''
         self.folder_tree.clear()
         if self.file_preview is not None:
             self.file_preview.clear()
@@ -1574,9 +1683,117 @@ class SearchModule(BaseModule):
                 dirs.append((prefix, d))
         return dirs
 
+    def _get_secondary_locations(self) -> List[Tuple[str, str]]:
+        """Get list of (label, path) tuples for configured secondary search
+        locations (e.g. CAM Files, Posted Code) from the
+        'secondary_search_locations' setting.
+
+        These are arbitrary, admin-configured reference folders -- unlike
+        customer/blueprint dirs there's no ITAR split to apply here, and
+        they're never indexed, linked, or copied into a job folder; see
+        _find_secondary_matches().
+
+        Each stored path is normalized (shared.utils.normalize_pasted_path)
+        before the isdir() check, so an already-saved quote-wrapped or
+        file:// entry starts resolving immediately rather than staying
+        silently dropped until someone notices and retypes it in Settings.
+        """
+        locations = []
+        for entry in self.app_context.get_setting('secondary_search_locations', []):
+            path = normalize_pasted_path(entry.get('path', ''))
+            if path and os.path.isdir(path):
+                label = entry.get('label', '') or os.path.basename(path.rstrip('\\/'))
+                locations.append((label, path))
+        return locations
+
+    def _find_secondary_matches(self, drawings: List[str]) -> List[Tuple[str, str]]:
+        """For each configured secondary location, find the newest file
+        anywhere under it (including subfolders) whose name contains one
+        of `drawings` as a case-insensitive substring -- the same "number
+        somewhere in the filename" convention SearchIndex.find_blueprint_pdf()
+        uses for blueprints.
+
+        Tries the SQLite index first (populated by the same background
+        IndexWorker that indexes jobs/blueprints -- see
+        SearchIndex.update_secondary()): a live recursive os.walk() per
+        selected row/search was the original implementation, correct but
+        slow on a real network share with years of accumulated files
+        (user report). Falls back to a live scan of just that one root
+        when it has never been indexed at all (see
+        is_secondary_root_indexed()'s docstring for why that's a cheap
+        existence check, not a live staleness re-verification -- the
+        latter costs the same directory walk as the scan it's meant to
+        replace, and this runs on every row selection) or the index is
+        unavailable, so results aren't simply empty before the first
+        post-launch index pass completes.
+        """
+        needles = [d.strip() for d in drawings if d.strip()]
+        if not needles:
+            return []
+
+        matches = []
+        for label, dir_path in self._get_secondary_locations():
+            match_path = self._find_secondary_match_in_index(needles, dir_path)
+            if match_path is None:
+                match_path = self._scan_secondary_location_live(dir_path, needles)
+            if match_path:
+                matches.append((label, match_path))
+        return matches
+
+    def _find_secondary_match_in_index(self, needles: List[str], dir_path: str) -> Optional[str]:
+        """Return the indexed match for dir_path, or None if the index is
+        unavailable/unusable here -- including a confirmed no-match, which
+        is indistinguishable from "not indexed" at this call site on
+        purpose (the caller falls back to a live scan either way; a
+        confirmed-empty live scan and a confirmed-empty index query agree,
+        so there's no behavioral difference to preserve)."""
+        if self._index is None:
+            return None
+        try:
+            if not self._index.is_secondary_root_indexed(dir_path):
+                return None
+            return self._index.find_secondary_file(needles, dir_path)
+        except sqlite3.Error as exc:
+            logger.warning("_find_secondary_matches: index query failed for %s: %s", dir_path, exc)
+            return None
+
+    def _scan_secondary_location_live(self, dir_path: str, needles: List[str]) -> Optional[str]:
+        """Live, recursive fallback for a secondary location the index
+        hasn't caught up on yet -- see _find_secondary_matches()'s
+        docstring. os.walk()'s default followlinks=False means a symlink/
+        junction loop can't send this into an infinite walk. onerror logs
+        a walk failure instead of silently dropping it (CODING_NOTES:
+        os.walk needs an onerror callback; wrap directory scans in
+        OSError handlers).
+        """
+        needles_lower = [n.lower() for n in needles]
+
+        def _on_walk_error(exc: OSError) -> None:
+            logger.warning("_scan_secondary_location_live: walk error: %s", exc)
+
+        newest_path = None
+        newest_mtime = -1.0
+        try:
+            for root, _dirs, files in os.walk(dir_path, onerror=_on_walk_error):
+                for name in files:
+                    if not any(needle in name.lower() for needle in needles_lower):
+                        continue
+                    full_path = os.path.join(root, name)
+                    try:
+                        mtime = os.path.getmtime(full_path)
+                    except OSError:
+                        continue
+                    if mtime > newest_mtime:
+                        newest_mtime = mtime
+                        newest_path = full_path
+        except OSError as exc:
+            logger.warning("_scan_secondary_location_live: walk failed for %s: %s", dir_path, exc)
+            return None
+        return newest_path
+
     def _is_within_permitted_roots(self, path: str) -> bool:
         """True if path's canonical location is under a currently non-ITAR
-        customer/blueprint root.
+        customer/blueprint root, or a configured secondary search location.
 
         Defense-in-depth for _open_item_externally(): the reparse-point
         filter in _populate_tree_level() is the primary guard against a
@@ -1594,6 +1811,7 @@ class SearchModule(BaseModule):
         real = os.path.normcase(os.path.realpath(path))
         roots = [os.path.realpath(d) for _, d in self._get_customer_files_dirs()]
         roots += [os.path.realpath(d) for _, d in self._get_blueprint_dirs()]
+        roots += [os.path.realpath(d) for _, d in self._get_secondary_locations()]
         for root in roots:
             root = os.path.normcase(root)
             try:
@@ -1689,7 +1907,7 @@ class SearchModule(BaseModule):
             QApplication.clipboard().setText(path)
             self.search_status_label.setText("Path copied to clipboard")
 
-    # ==================== Folder Contents Panel ====================
+    # ==================== Job Contents Panel ====================
 
     def _on_folder_file_selected(self, current, previous):
         """Preview the file selected in the folder tree"""
@@ -1705,21 +1923,64 @@ class SearchModule(BaseModule):
             self.file_preview.clear()
 
     def _on_result_selected(self, row: int):
-        """Populate folder tree when a search result row is selected"""
+        """Populate folder tree when a search result row is selected (or
+        when there's no row to select at all -- row may be -1, e.g. right
+        after a search with zero results, or one whose first result simply
+        isn't auto-selected; see the call sites in _execute_search()/
+        _search_from_index()/_on_search_finished()).
+
+        Secondary-location matches (see _find_secondary_matches) are merged
+        into the same tree as extra top-level entries, labeled with their
+        configured location name, rather than living in a separate panel --
+        they're still just "things found for this search", same as a job's
+        own folder contents. Looked up by the selected row's own drawings,
+        any dash-separated token in its description (_extract_dashed_tokens
+        -- a part number with no folder-naming-convention drawing segment
+        of its own still has its part number sitting in free-text
+        description, e.g. "lever arm 198-D-M49A"), *and* the raw search
+        term, all together: a part/drawing number typed into Search with
+        no matching (or no currently Active) JobBOSS job has no row to
+        select at all, so the term itself is the only signal available,
+        and omitting it would mean this feature never fires for exactly
+        the case it exists for.
+
+        Guards on folder_tree being built: a real caller can only reach
+        this once the Search tab's widget exists (it's wired up as a Qt
+        signal connection inside _create_widget() itself), but
+        _execute_search()/_search_from_index() now call this directly too
+        (not just via the signal) so a secondary-location match still
+        shows up even when nothing gets auto-selected -- a unit test
+        exercising either of those without building the real widget
+        (an established pattern elsewhere in this module's test suite)
+        would otherwise crash here on a lazily-constructed None.
+        """
+        if self.folder_tree is None:
+            return
         self.folder_tree.clear()
         if self.file_preview is not None:
             self.file_preview.clear()
-        if row < 0 or row >= len(self.search_results):
-            return
 
-        path = self.search_results[row]['path']
-        if not os.path.exists(path):
-            item = QTreeWidgetItem(["(folder not found)"])
-            item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEnabled)
+        drawings: List[str] = []
+        if 0 <= row < len(self.search_results):
+            result = self.search_results[row]
+            path = result['path']
+            if not os.path.exists(path):
+                item = QTreeWidgetItem(["(folder not found)"])
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEnabled)
+                self.folder_tree.addTopLevelItem(item)
+            else:
+                self._populate_tree_level(self.folder_tree.invisibleRootItem(), path)
+            drawings = list(result.get('drawings', []))
+            drawings += _extract_dashed_tokens(result.get('description', ''))
+
+        if self._last_search_term:
+            drawings = drawings + [self._last_search_term]
+
+        for label, match_path in self._find_secondary_matches(drawings):
+            item = QTreeWidgetItem([f"[{label}] {os.path.basename(match_path)}"])
+            item.setData(0, Qt.ItemDataRole.UserRole, match_path)
+            item.setData(0, self._SECONDARY_MATCH_ROLE, True)
             self.folder_tree.addTopLevelItem(item)
-            return
-
-        self._populate_tree_level(self.folder_tree.invisibleRootItem(), path)
 
     def _populate_tree_level(self, parent_item, dir_path: str):
         """Read one level of dir_path and add children to parent_item.
@@ -1738,29 +1999,47 @@ class SearchModule(BaseModule):
         live or index-derived, so a stale or reparse-point path there
         would otherwise have its contents listed before any check ran
         (CodeRabbit, PR #315).
+
+        Uses os.scandir() rather than os.listdir() + a path-based isdir()/
+        hidden-attribute check per entry: each of those re-stats the entry
+        individually (a separate network round trip per entry on a mapped
+        drive), while scandir()'s DirEntry caches that same stat info from
+        the directory read itself. Measured on a real 371-file customer
+        blueprint folder (selecting a blueprint search result shows that
+        whole folder, not the handful of files a job folder typically
+        has): ~2s -> ~1ms (user report).
+        is_reparse_point() is unavoidably still a per-entry syscall on a
+        read-only (kiosk) install specifically -- it already is for other
+        callers too, and giving it a DirEntry-based fast path is a larger,
+        separate change than this fix's scope.
         """
         readonly = self.app_context.is_readonly()
         if readonly and (is_reparse_point(dir_path) or not self._is_within_permitted_roots(dir_path)):
             return
         try:
-            raw = os.listdir(dir_path)
+            with os.scandir(dir_path) as it:
+                raw_entries = list(it)
         except OSError:
             return
 
-        entries = sorted(
-            [
-                n for n in raw
-                if not _is_hidden_file(os.path.join(dir_path, n), n)
-                and not (readonly and is_reparse_point(os.path.join(dir_path, n)))
-            ],
-            key=lambda n: (not os.path.isdir(os.path.join(dir_path, n)), n.lower()),
-        )
+        filtered = []
+        for entry in raw_entries:
+            if _is_hidden_dir_entry(entry):
+                continue
+            if readonly and is_reparse_point(entry.path):
+                continue
+            try:
+                is_dir = entry.is_dir()
+            except OSError:
+                is_dir = False
+            filtered.append((entry.name, entry.path, is_dir))
 
-        for name in entries:
-            full_path = os.path.join(dir_path, name)
+        filtered.sort(key=lambda t: (not t[2], t[0].lower()))
+
+        for name, full_path, is_dir in filtered:
             item = QTreeWidgetItem([name])
             item.setData(0, Qt.ItemDataRole.UserRole, full_path)
-            if os.path.isdir(full_path):
+            if is_dir:
                 placeholder = QTreeWidgetItem([""])
                 placeholder.setData(0, self._PLACEHOLDER_ROLE, True)
                 item.addChild(placeholder)
@@ -1862,6 +2141,7 @@ class SearchModule(BaseModule):
 
         is_file = os.path.isfile(path)
         readonly = self.app_context.is_readonly()
+        is_secondary_match = bool(item.data(0, self._SECONDARY_MATCH_ROLE))
 
         if readonly and not is_file:
             return  # nothing this install may offer for a directory
@@ -1883,9 +2163,11 @@ class SearchModule(BaseModule):
             print_action.triggered.connect(self._print_selected_folder_files)
             # "Blueprints Path" hard-links the file into the blueprints folder
             # (and can persist a settings change) — not available on read-only
-            # (search-only) installs. See _blueprints_path_action()'s own
-            # readonly_mode guard for the defense-in-depth check.
-            if not readonly:
+            # (search-only) installs, nor on a secondary-location match: those
+            # are strictly read-only, never linked/copied anywhere (see
+            # _find_secondary_matches's docstring). See _blueprints_path_action()'s
+            # own readonly_mode guard for the defense-in-depth check.
+            if not readonly and not is_secondary_match:
                 bp_action = menu.addAction("Blueprints Path")
                 bp_action.triggered.connect(lambda: self._blueprints_path_action(path))
 

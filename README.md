@@ -131,6 +131,8 @@ On first launch a setup wizard walks you through configuration. You can re-run i
    - **Blueprints Directory** — central storage for all blueprint files
    - **Customer Files Directory** — where job folders will be created
    - **ITAR Directories** — optional separate directories for ITAR-controlled projects
+   - **Secondary Search Locations** — optional, any number of extra read-only reference folders
+     (e.g. CAM files, posted NC code) — see "Searching" below
 3. Choose your link type (Hard Link recommended to save disk space)
 4. Set blueprint file extensions (default: `.pdf`, `.dwg`, `.dxf`)
 5. Toggle **Skip image attachments** to filter out images when dragging emails from Outlook (enabled by default)
@@ -294,6 +296,14 @@ The **Search** tab provides powerful search capabilities:
 - Two search modes:
   - **Search All Folders** (Legacy mode) — full recursive search; handles inconsistent folder structures from legacy files; slower but comprehensive
   - **Strict Format** (Faster) — only searches properly formatted job folders; filter by specific fields (customer, job #, description, drawings)
+- Strict Format searches use a background-built SQLite index for speed. A zero-result search trusts the
+  index rather than re-verifying every customer/blueprint folder against disk (which previously cost
+  multiple seconds on a large network share) — a job, blueprint, or Secondary Search Location file added
+  since the last index update won't show up in search until the next one. The **⟳ Refresh Index** button
+  (next to Search/Clear) triggers an incremental update on demand — only directories that actually
+  changed get re-walked, so it's cheap when nothing's changed and still picks up anything new. **Rebuild
+  Search Index** (Tools menu) instead does a full clear-and-rescan, for when the index is suspected wrong
+  rather than just behind.
 - Click column headers to sort results
 - Double-click a result to open the job folder
 - Right-click for context menu (copy path, open location, print)
@@ -308,6 +318,19 @@ The **Search** tab provides powerful search capabilities:
   from Strict search results with no indication anywhere (Search All Folders' full recursive walk can
   still stumble onto them, just without flagging anything as unusual); the report groups unrecognized
   folders ahead of near-miss PO-naming typos so the ones most likely to need fixing stand out.
+- **Secondary Search Locations** — configure any number of extra, read-only reference folders in
+  Settings (e.g. a CAM files share, a posted NC code share). The Job Contents panel shows the newest
+  file *anywhere under* each configured location (including subfolders — these are searched recursively,
+  not just their top level) whose name contains the typed search term, the selected job's own
+  drawing/part numbers, or a dash-separated part number found in its description (e.g. "lever arm
+  198-D-M49A"), labeled `[Location Name] filename`. This runs for the search term itself, not only a
+  selected job's drawings — so a part number with no matching (or no currently Active) JobBOSS job still
+  surfaces its CAM/posted-code file even when the job search finds zero results. These are strictly
+  view/print only — never linked, copied, or written anywhere, regardless of the Link Type setting used
+  for blueprints. A pasted path wrapped in quotes (Explorer's "Copy as path") or a `file://` URI is
+  cleaned up automatically. Indexed by the same background indexer that indexes jobs and blueprints for
+  fast lookups on a large share; falls back to a live scan for a location the index hasn't caught up on
+  yet (e.g. right after adding it, or before the first index pass completes after launch).
 
 ## File Structure
 

@@ -87,6 +87,16 @@
           </property>
          </widget>
         </item>
+        <item>
+         <widget class="QPushButton" name="refresh_index_btn">
+          <property name="toolTip">
+           <string>Pick up files added or changed since the last index update, without a full rebuild</string>
+          </property>
+          <property name="text">
+           <string>⟳ Refresh Index</string>
+          </property>
+         </widget>
+        </item>
        </layout>
       </item>
       <item>

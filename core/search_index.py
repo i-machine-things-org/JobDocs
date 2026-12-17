@@ -66,6 +66,15 @@ CREATE TABLE IF NOT EXISTS indexed_dirs (
     PRIMARY KEY (dir_path, prefix, kind)
 );
 
+CREATE TABLE IF NOT EXISTS secondary_files (
+    id          INTEGER PRIMARY KEY,
+    root        TEXT    NOT NULL,
+    filename    TEXT    NOT NULL,
+    dir_path    TEXT    NOT NULL,
+    mtime       REAL    NOT NULL,
+    UNIQUE(root, dir_path, filename)
+);
+
 CREATE INDEX IF NOT EXISTS idx_jobs_number      ON jobs(job_number  COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_jobs_cust        ON jobs(customer    COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_jobs_desc        ON jobs(description COLLATE NOCASE);
@@ -75,6 +84,8 @@ CREATE INDEX IF NOT EXISTS idx_bp_filename      ON bp_files(filename COLLATE NOC
 CREATE INDEX IF NOT EXISTS idx_bp_cust          ON bp_files(customer COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_quotes_name      ON quotes(quote_name COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_quotes_cust      ON quotes(customer   COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_secondary_name   ON secondary_files(filename COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_secondary_root   ON secondary_files(root);
 """
 
 _MIGRATION_V1 = """
@@ -785,6 +796,170 @@ class SearchIndex:
                 logger.error("search_index: operational error during update: %s", exc)
                 raise
 
+    def update_secondary(
+        self,
+        locations: List[Tuple[str, str]],
+        progress: Optional[Callable[[str], None]] = None,
+        cancelled: Optional[Callable[[], bool]] = None,
+    ) -> None:
+        """Incrementally index configured Secondary Search Locations
+        (locations: (label, root_path) pairs, same shape
+        SearchModule._get_secondary_locations() returns).
+
+        Mirrors bp_files' indexing shape (recurse the whole tree, one
+        staleness unit per root) rather than jobs' (one unit per customer
+        subfolder) -- there's no customer concept here, just an arbitrary
+        admin-configured folder to walk in full. indexed_dirs rows use an
+        empty prefix (dir_path alone -- the root's own path -- already
+        uniquely identifies the row; there's no second axis like bp's
+        per-customer prefix to disambiguate). The display label isn't
+        stored here at all: it's resolved from the live
+        'secondary_search_locations' setting at query time, so renaming a
+        location in Settings doesn't require a re-index.
+        """
+
+        def _emit(msg: str) -> None:
+            if progress:
+                progress(msg)
+
+        def _cancelled() -> bool:
+            return bool(cancelled and cancelled())
+
+        roots = {_norm_path(root) for _, root in locations}
+
+        try:
+            with closing(self._connect()) as conn, conn:
+                if roots:
+                    placeholders = ','.join('?' * len(roots))
+                    conn.execute(
+                        f"DELETE FROM secondary_files WHERE root NOT IN ({placeholders})",  # nosec B608  # noqa: S608, E501
+                        tuple(roots),
+                    )
+                    conn.execute(
+                        f"DELETE FROM indexed_dirs WHERE kind='sec' AND dir_path NOT IN ({placeholders})",  # nosec B608  # noqa: S608, E501
+                        tuple(roots),
+                    )
+                else:
+                    conn.execute("DELETE FROM secondary_files")
+                    conn.execute("DELETE FROM indexed_dirs WHERE kind='sec'")
+
+                for root in roots:
+                    if _cancelled():
+                        return
+                    if not os.path.isdir(root):
+                        continue
+                    if not self._is_stale(conn, root, '', 'sec', recursive=True):
+                        continue
+
+                    _emit(f"Indexing {root}…")
+
+                    # Accumulate rows before touching the DB so a cancelled
+                    # walk never leaves this root with zero indexed rows.
+                    new_rows: List[Tuple] = []
+                    completed = False
+                    walk_failed = False
+
+                    def _on_walk_error(err: OSError, _path: str = root) -> None:
+                        nonlocal walk_failed
+                        walk_failed = True
+                        logger.warning("search_index: os.walk(%s): %s", _path, err)
+
+                    try:
+                        for current_dir, _dirs, files in os.walk(root, onerror=_on_walk_error):
+                            if _cancelled():
+                                break
+                            for filename in files:
+                                file_path = os.path.join(current_dir, filename)
+                                try:
+                                    mtime = os.path.getmtime(file_path)
+                                except OSError:
+                                    continue
+                                new_rows.append((root, filename, current_dir, mtime))
+                        else:
+                            completed = True
+                    except OSError as exc:
+                        walk_failed = True
+                        logger.warning("search_index: os.walk(%s): %s", root, exc)
+
+                    completed = completed and not walk_failed
+
+                    if completed:
+                        conn.execute("DELETE FROM secondary_files WHERE root=?", (root,))
+                        conn.executemany(
+                            """INSERT OR REPLACE INTO secondary_files
+                               (root, filename, dir_path, mtime)
+                               VALUES(?,?,?,?)""",
+                            new_rows,
+                        )
+                        self._mark_indexed(conn, root, '', 'sec', recursive=True)
+
+        except sqlite3.OperationalError as exc:
+            if "database is locked" in str(exc).lower():
+                logger.warning("search_index: could not acquire write lock for update_secondary: %s", exc)
+            else:
+                logger.error("search_index: operational error during update_secondary: %s", exc)
+                raise
+
+    def is_secondary_root_indexed(self, root: str) -> bool:
+        """True if `root` has been indexed by update_secondary() at least
+        once -- a cheap existence check only, not a live staleness
+        re-verification.
+
+        Deliberately NOT the same "confirmed unchanged since" check
+        is_fully_covered() uses for cf/bp (an earlier version of this
+        method did exactly that, via the same recursive-walk
+        _is_stale(recursive=True) update_secondary() itself uses to
+        decide whether to re-walk) -- that check costs the same
+        directory-tree walk as the indexing it's supposedly avoiding
+        (os.walk()'s underlying scandir() lists each directory's files
+        too, even though only `dirs` gets examined), and this method is
+        called on every single row selection, not once per search like
+        is_fully_covered() is. On a real multi-year CNC share that made
+        every click just as slow as the original live scan this feature
+        replaced (user report). A result only a background re-index can
+        resolve is acceptably stale between launches -- update_secondary()
+        itself still does the real recursive staleness check, just off
+        the GUI thread and once per launch (or manual rebuild) rather than
+        once per click.
+        """
+        try:
+            with closing(self._connect(timeout=2.0)) as conn:
+                row = conn.execute(
+                    "SELECT 1 FROM indexed_dirs WHERE dir_path=? AND kind='sec' LIMIT 1",
+                    (_norm_path(root),),
+                ).fetchone()
+                return row is not None
+        except sqlite3.Error:
+            return False
+
+    def find_secondary_file(self, terms: List[str], root: str) -> Optional[str]:
+        """Return the path of the newest indexed secondary-location file
+        under `root` whose filename contains any of `terms` as a
+        case-insensitive substring, or None if there's no match.
+
+        Only ever called after is_secondary_root_fresh(root) is True (see
+        that method's docstring) -- an empty result here is trusted as a
+        confirmed no-match, not "not indexed yet".
+        """
+        needles = [t for t in terms if t]
+        if not needles:
+            return None
+        root = _norm_path(root)
+        conditions = []
+        params: list = [root]
+        for term in needles:
+            conditions.append("filename LIKE ? ESCAPE '\\' COLLATE NOCASE")
+            params.append(f'%{_escape_like(term)}%')
+        sql = (
+            "SELECT dir_path, filename FROM secondary_files "  # nosec B608  # noqa: S608
+            f"WHERE root=? AND ({' OR '.join(conditions)}) ORDER BY mtime DESC LIMIT 1"
+        )
+        with closing(self._connect(timeout=5.0)) as conn:
+            row = conn.execute(sql, params).fetchone()
+        if row is None:
+            return None
+        return os.path.join(row['dir_path'], row['filename'])
+
     def clear_all(self) -> bool:
         """Wipe every indexed row, including indexed_dirs's per-directory
         mtime bookkeeping, so the next update() treats every directory as
@@ -805,6 +980,7 @@ class SearchIndex:
                 conn.execute("DELETE FROM jobs")
                 conn.execute("DELETE FROM bp_files")
                 conn.execute("DELETE FROM quotes")
+                conn.execute("DELETE FROM secondary_files")
                 conn.execute("DELETE FROM indexed_dirs")
             return True
         except sqlite3.OperationalError as exc:
@@ -834,54 +1010,83 @@ class SearchIndex:
         self, cf_dirs: List[Tuple[str, str]], bp_dirs: List[Tuple[str, str]],
     ) -> bool:
         """Return True if every customer directory currently on disk under
-        cf_dirs/bp_dirs is indexed and unchanged since its last successful scan.
+        cf_dirs/bp_dirs has been indexed at least once.
 
         Lets a zero-result search trust the index instead of always falling
         back to a live filesystem walk: a customer folder is only marked in
         indexed_dirs once its scan completes successfully (update() skips
-        marking it on cancellation/scan failure), so an unmarked or
-        since-modified customer means the index hasn't caught up yet — e.g.
-        a folder created after the last background index run. For cf, a
-        customer directory's own mtime only reflects changes to its *direct*
-        children, so a new job added inside an existing PO-container
-        subdirectory doesn't touch it — every previously-recorded container
-        beneath the customer dir is checked too, mirroring update()'s own
-        prev_containers staleness check. bp coverage reuses its single-row
-        recursive mtime check since update() indexes each bp customer as one
-        unit. Only os.listdir()/getmtime() calls, no directory walk of its own.
+        marking it on cancellation/scan failure), so an unmarked customer
+        means the index hasn't caught up to it at all yet — e.g. a folder
+        created after the last background index run.
+
+        A cheap existence check only, not a live staleness re-verification
+        (no mtime comparison, no recursive walk at all): an earlier version
+        used _is_stale()'s mtime check (recursively for bp, plus every
+        previously-recorded PO-container row for cf), the same way
+        update_secondary()'s own staleness check decides whether to re-walk
+        a root -- same root cause already fixed there (see
+        is_secondary_root_indexed()'s docstring). That ran on every
+        *zero-result* search, which is common and expected when searching
+        by a part/drawing number rather than a job number. Trades a real
+        but narrow gap (a job/blueprint file added since the last
+        successful background index pass is invisible to search until the
+        next launch or a manual "Rebuild Search Index") for eliminating a
+        multi-second stall on a very common search pattern — confirmed
+        trade-off, not an oversight.
+
+        Two more measured fixes layered on top of that same trade-off,
+        against this app's real production index (~230 cf customers, ~150
+        bp customers on a real mapped network drive): one indexed_dirs
+        query per (prefix, kind) instead of one per customer (set
+        membership in Python, not a query per row), and os.scandir() with
+        DirEntry.is_dir() instead of os.listdir() + os.path.isdir() per
+        entry -- the latter re-stats each entry individually (a separate
+        network round trip per entry), while scandir() reuses the stat
+        info the directory read already returned. 4.17s -> 1.0s -> 0.618s
+        -> 0.006s across the three fixes, measured end to end on a
+        zero-result search.
 
         Doesn't exclude reparse-point "customer" entries the way update()
         and find_job_folders()/find_quote_folders() now do (CodeRabbit, PR
         #315) — this method only decides whether to trust the index or fall
-        back to a live scan, via mtime checks; it never reads or exposes
-        file content/names itself, and doesn't take app_context (so it has
-        no is_readonly() to gate on without a signature change touching ~20
-        call sites). Left out of that fix's scope on that basis.
+        back to a live scan; it never reads or exposes file content/names
+        itself, and doesn't take app_context (so it has no is_readonly() to
+        gate on without a signature change touching ~20 call sites). Left
+        out of that fix's scope on that basis.
         """
         try:
             with closing(self._connect(timeout=2.0)) as conn:
                 for kind, dirs in (('cf', cf_dirs), ('bp', bp_dirs)):
                     for prefix, base_dir in dirs:
                         try:
-                            customers = [
-                                d for d in os.listdir(base_dir)
-                                if os.path.isdir(os.path.join(base_dir, d))
-                            ]
+                            # scandir(), not listdir()+isdir(): isdir() on
+                            # each entry re-stats it individually (a separate
+                            # network round trip per entry on a mapped
+                            # drive); scandir()'s DirEntry.is_dir() reuses
+                            # the stat info the directory read already
+                            # returned. Measured ~370ms -> ~1ms for this
+                            # app's real customer/blueprint directory counts.
+                            with os.scandir(base_dir) as it:
+                                customers = [e.name for e in it if e.is_dir()]
                         except OSError:
                             continue
+                        if not customers:
+                            continue
+                        # One query per (prefix, kind) rather than one per
+                        # customer -- indexed_dirs also holds deeper
+                        # container rows (PO subfolders, etc.) under the
+                        # same (prefix, kind), but membership is all this
+                        # needs, not an exact row count.
+                        indexed_paths = {
+                            row['dir_path'] for row in conn.execute(
+                                "SELECT dir_path FROM indexed_dirs WHERE prefix=? AND kind=?",
+                                (prefix, kind),
+                            )
+                        }
                         for customer in customers:
                             customer_path = _norm_path(os.path.join(base_dir, customer))
-                            if self._is_stale(conn, customer_path, prefix, kind, recursive=(kind == 'bp')):
+                            if customer_path not in indexed_paths:
                                 return False
-                            if kind == 'cf':
-                                containers = conn.execute(
-                                    "SELECT dir_path FROM indexed_dirs"
-                                    " WHERE prefix=? AND kind=? AND dir_path LIKE ? ESCAPE '!'",
-                                    (prefix, kind, _like_prefix(customer_path)),
-                                ).fetchall()
-                                for row in containers:
-                                    if self._is_stale(conn, row['dir_path'], prefix, kind):
-                                        return False
         except sqlite3.Error:
             return False
         return True

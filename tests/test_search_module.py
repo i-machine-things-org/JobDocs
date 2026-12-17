@@ -8,6 +8,7 @@ the index is disabled following repeated failures) crash on None.is_fully_covere
 """
 
 import os
+from contextlib import contextmanager
 from datetime import datetime
 from unittest.mock import MagicMock, patch
 
@@ -299,6 +300,33 @@ def _make_module_for_rebuild_index() -> SearchModule:
     return module
 
 
+class TestRefreshIndexButton:
+    """The Search tab's "Refresh Index" button calls start_indexer()'s
+    incremental update (only directories that are actually stale get
+    re-walked), not rebuild_search_index()'s full clear+rescan -- it's the
+    user-facing "check now" action for is_fully_covered() no longer
+    re-verifying freshness live on every search (see that method's own
+    docstring)."""
+
+    def test_calls_the_incremental_indexer_not_a_full_rebuild(self):
+        module = _make_module_for_rebuild_index()
+
+        module._on_refresh_index_clicked()
+
+        module.start_indexer.assert_called_once_with()
+
+    def test_repeat_click_while_running_is_a_safe_noop(self):
+        """start_indexer() itself already no-ops when a worker is running
+        -- this just proves the button's handler doesn't add its own
+        guard that could get out of sync with that one."""
+        module = _make_module_for_rebuild_index()
+
+        module._on_refresh_index_clicked()
+        module._on_refresh_index_clicked()
+
+        assert module.start_indexer.call_count == 2
+
+
 class TestRebuildSearchIndex:
     """rebuild_search_index() must never block the GUI thread on an
     in-flight indexer (CodeRabbit, PR #329) -- a cancel()+wait() here would
@@ -348,6 +376,78 @@ class TestRebuildSearchIndex:
 
         module._index_worker.cancel.assert_not_called()
         module.start_indexer.assert_called_once_with(rebuild=True)
+
+
+def _make_module_for_start_indexer() -> SearchModule:
+    module = SearchModule()
+    module._widget = None
+    module._index = MagicMock()
+    module._index_worker = None
+    module._app_context = MagicMock()
+    module._get_customer_files_dirs = MagicMock(return_value=[])
+    module._get_blueprint_dirs = MagicMock(return_value=[])
+    module._get_secondary_locations = MagicMock(return_value=[])
+    module._on_index_progress = MagicMock()
+    module._on_index_result = MagicMock()
+    module._on_index_clear_failed = MagicMock()
+    module._on_index_worker_stopped = MagicMock()
+    return module
+
+
+class TestStartIndexerIncludesSecondaryLocations:
+    """start_indexer() must gather and pass through configured Secondary
+    Search Locations the same way it already does cf/bp dirs, or
+    SearchIndex.update_secondary() never runs at all.
+
+    Patches IndexWorker via patch.dict on SearchModule.start_indexer's own
+    __globals__, not patch('modules.search.module.IndexWorker') (a string
+    lookup resolved through sys.modules at patch time) -- see
+    test_search_readonly.py's _patched_search_module_global helper for why:
+    core.module_loader's dev-mode path can register a second, distinct
+    module object under this same dotted name, and if an earlier test in
+    the same session triggered that, sys.modules may hold that copy
+    instead of the one SearchModule.start_indexer actually reads
+    IndexWorker from -- patching the wrong one makes call_args silently
+    stay None while the *real* IndexWorker still runs underneath.
+    """
+
+    @contextmanager
+    def _patched_index_worker(self):
+        mock_worker_cls = MagicMock()
+        with patch.dict(SearchModule.start_indexer.__globals__, {'IndexWorker': mock_worker_cls}):
+            yield mock_worker_cls
+
+    def test_secondary_locations_reach_the_worker(self):
+        module = _make_module_for_start_indexer()
+        module._get_secondary_locations = MagicMock(return_value=[('CAM Files', 'Z:/CAM')])
+
+        with self._patched_index_worker() as mock_worker_cls:
+            mock_worker_cls.return_value = MagicMock()
+            module.start_indexer()
+
+        _, kwargs = mock_worker_cls.call_args
+        assert kwargs['secondary_locations'] == [('CAM Files', 'Z:/CAM')]
+
+    def test_runs_when_only_secondary_locations_are_configured(self):
+        """The "nothing configured" early-return must not skip indexing
+        just because cf/bp are both empty -- a search-only install with
+        just Secondary Search Locations set up still needs them indexed."""
+        module = _make_module_for_start_indexer()
+        module._get_secondary_locations = MagicMock(return_value=[('CAM Files', 'Z:/CAM')])
+
+        with self._patched_index_worker() as mock_worker_cls:
+            mock_worker_cls.return_value = MagicMock()
+            module.start_indexer()
+
+        mock_worker_cls.assert_called_once()
+
+    def test_still_skips_when_nothing_at_all_is_configured(self):
+        module = _make_module_for_start_indexer()
+
+        with self._patched_index_worker() as mock_worker_cls:
+            module.start_indexer()
+
+        mock_worker_cls.assert_not_called()
 
 
 class TestIndexWorkerStoppedDeferredRestart:

@@ -649,6 +649,10 @@ class JobDocsMainWindow(QMainWindow):
         'customer_files_dir': '',
         'itar_blueprints_dir': '',
         'itar_customer_files_dir': '',
+        # Extra read-only reference folders (e.g. CAM files, posted NC code)
+        # searched by a job's drawing/part number for the newest matching
+        # file -- never linked, copied, or indexed. List of {"label", "path"}.
+        'secondary_search_locations': [],
         'link_type': 'hard',
         'blueprint_extensions': ['.pdf', '.dwg', '.dxf'],
         'allow_duplicate_jobs': False,

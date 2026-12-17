@@ -383,6 +383,9 @@ class _SlowIndex:
                 return
             time.sleep(self.step_delay)
 
+    def update_secondary(self, locations, progress=None, cancelled=None):
+        pass
+
     def job_count(self):
         return 0
 
@@ -516,6 +519,7 @@ def test_rebuild_search_index_defers_to_a_fresh_worker_once_the_old_one_stops(qa
     module._index = slow_index
     module._get_customer_files_dirs = MagicMock(return_value=[('', str(tmp_path))])
     module._get_blueprint_dirs = MagicMock(return_value=[])
+    module._get_secondary_locations = MagicMock(return_value=[])
 
     module.start_indexer()
     try:

@@ -3,6 +3,7 @@
 import os
 import shutil
 import sqlite3
+import time
 
 import pytest
 
@@ -433,13 +434,12 @@ class TestIsFullyCovered:
             conn.execute("DROP TABLE indexed_dirs")
         assert index.is_fully_covered([('', str(cf_root))], []) is False
 
-    def test_new_job_in_existing_po_container_is_not_covered(self, tmp_path):
-        # A customer directory's own mtime only reflects changes to its
-        # *direct* children -- adding a job folder inside an already-indexed
-        # PO-container subdirectory changes that container's mtime, not the
-        # customer dir's. is_fully_covered() must check previously-recorded
-        # containers too, not just the customer-level indexed_dirs row
-        # (CodeRabbit finding, PR #305 independent review).
+    def test_new_job_in_existing_po_container_is_accepted_as_stale(self, tmp_path):
+        """is_fully_covered() deliberately no longer re-verifies a previously
+        -indexed container's mtime (see its own docstring on the
+        performance trade-off this accepts) -- a job added inside an
+        already-indexed PO container is invisible to this check until the
+        next background index pass or manual rebuild, not caught live."""
         cf_root = tmp_path / 'customer_files'
         customer_path = cf_root / 'Acme'
         po_dir = customer_path / 'job documents' / 'PO-1001'
@@ -451,53 +451,24 @@ class TestIsFullyCovered:
         assert index.is_fully_covered([('', str(cf_root))], []) is True
 
         # A new job shows up inside the existing PO-1001 container after the
-        # last index run -- customer_path itself is untouched.
+        # last index run -- still reports covered (accepted staleness).
         (po_dir / '22222_NewShaft').mkdir(parents=True)
-        assert index.is_fully_covered([('', str(cf_root))], []) is False
+        assert index.is_fully_covered([('', str(cf_root))], []) is True
 
-    def test_new_job_in_initially_empty_po_container_is_not_covered(self, tmp_path):
-        # CodeRabbit finding on PR #316: update() used to derive container_dirs
-        # only from *found* jobs' ancestor paths, so a PO folder that matched
-        # the naming convention but held zero jobs at index time was never
-        # recorded in indexed_dirs at all. A job created in it afterward left
-        # is_fully_covered() with no row to compare a changed mtime against,
-        # so it kept trusting a zero-result search. find_job_folders() now
-        # reports every examined PO container via its `containers` out-param,
-        # whether or not it currently holds any jobs.
+    def test_new_customer_with_no_indexed_dirs_row_at_all_is_not_covered(self, tmp_path):
+        """The accepted-staleness trade-off only applies to a container
+        that was indexed at *some* point -- a customer with literally no
+        indexed_dirs row yet (never scanned) must still report not
+        covered, or a zero-result search for a customer added since the
+        app launched would silently never be found."""
         cf_root = tmp_path / 'customer_files'
-        customer_path = cf_root / 'Acme'
-        po_dir = customer_path / 'job documents' / 'PO-1001'
-        po_dir.mkdir(parents=True)  # PO folder exists but is empty
-
-        ctx = _make_app_context('{customer}/job documents/PO-{po_number}/{job_folder}')
+        (cf_root / 'Acme' / '12345_Bracket').mkdir(parents=True)
+        ctx = _make_app_context()
         index = _make_index(tmp_path)
         index.update(cf_dirs=[('', str(cf_root))], bp_dirs=[], app_context=ctx)
         assert index.is_fully_covered([('', str(cf_root))], []) is True
 
-        # A job is created inside the previously-empty PO-1001 container.
-        (po_dir / '22222_NewShaft').mkdir(parents=True)
-        assert index.is_fully_covered([('', str(cf_root))], []) is False
-
-    def test_new_job_in_po_container_missing_its_subdir_is_not_covered(self, tmp_path):
-        # CodeRabbit finding on PR #316 (a gap in the fix directly above): the
-        # prior fix only appended po_path to `containers` *after* confirming
-        # sub_path exists. For a structure with a literal subdirectory between
-        # the PO folder and {job_folder} (post_po non-empty, e.g. "job
-        # documents"), a PO folder that exists but doesn't have that
-        # subdirectory yet (truly empty, not even the container dir) was never
-        # recorded at all -- not just stale, invisible to is_fully_covered().
-        cf_root = tmp_path / 'customer_files'
-        customer_path = cf_root / 'Acme'
-        po_dir = customer_path / 'PO-1001'
-        po_dir.mkdir(parents=True)  # PO-1001 exists but has no "job documents" yet
-
-        ctx = _make_app_context('{customer}/PO-{po_number}/job documents/{job_folder}')
-        index = _make_index(tmp_path)
-        index.update(cf_dirs=[('', str(cf_root))], bp_dirs=[], app_context=ctx)
-        assert index.is_fully_covered([('', str(cf_root))], []) is True
-
-        # "job documents" is created inside PO-1001, with a job inside it.
-        (po_dir / 'job documents' / '22222_NewShaft').mkdir(parents=True)
+        (cf_root / 'NewCo' / '99999_Widget').mkdir(parents=True)
         assert index.is_fully_covered([('', str(cf_root))], []) is False
 
 
@@ -913,7 +884,16 @@ class TestUpdateHandlesMixedPathSeparators:
         assert [r['job_number'] for r in results] == ['22222']
 
     @pytest.mark.skipif(os.name != 'nt', reason="Windows-only, see class docstring")
-    def test_is_fully_covered_does_not_falsely_trust_stale_data(self, tmp_path):
+    def test_is_fully_covered_with_mixed_separators_does_not_crash_or_misreport(self, tmp_path):
+        """is_fully_covered() no longer does any container-level LIKE-prefix
+        matching at all (see its own docstring on the accepted-staleness
+        trade-off) -- the mixed-separator bug this test originally guarded
+        against (a stale prefix match silently never comparing a changed
+        container's mtime) has no equivalent mechanism left to have that
+        bug. What's left to prove: a forward-slash base_dir still resolves
+        to the same normalized customer_path recorded at index time, so
+        this doesn't regress to "not covered" (missing the row) either.
+        """
         cf_root = tmp_path / 'customer_files'
         customer_path = cf_root / 'Acme'
         (customer_path / 'job documents' / '11111_First').mkdir(parents=True)
@@ -925,7 +905,7 @@ class TestUpdateHandlesMixedPathSeparators:
 
         (customer_path / 'job documents' / '22222_Second').mkdir(parents=True)
 
-        assert index.is_fully_covered(cf_dirs=[('', base_dir)], bp_dirs=[]) is False
+        assert index.is_fully_covered(cf_dirs=[('', base_dir)], bp_dirs=[]) is True
 
 
 class TestUpdateNormalizesBlueprintCleanupPaths:
@@ -1074,3 +1054,194 @@ class TestMigrationToV6ReparsesJobFolders:
             kinds = [row[0] for row in conn.execute("SELECT kind FROM indexed_dirs")]
         assert version == 6
         assert kinds == ['bp']
+
+
+class TestUpdateSecondary:
+    """update_secondary() indexes every file under each configured
+    Secondary Search Location recursively, as one staleness unit per root
+    -- mirrors bp_files' per-customer recursive indexing shape, but there
+    is no customer concept here, just a root to walk in full."""
+
+    def test_indexes_files_in_nested_subfolders(self, tmp_path):
+        root = tmp_path / 'CAM Files'
+        nested = root / 'Acme' / '2026'
+        nested.mkdir(parents=True)
+        (nested / '198-D-M49A.mcam').write_text('x')
+        index = _make_index(tmp_path)
+
+        index.update_secondary([('CAM Files', str(root))])
+
+        with sqlite3.connect(str(index._db_path)) as conn:
+            rows = conn.execute("SELECT filename, dir_path FROM secondary_files").fetchall()
+        assert len(rows) == 1
+        assert rows[0][0] == '198-D-M49A.mcam'
+
+    def test_skips_reindexing_a_root_marked_fresh(self, tmp_path):
+        """A root confirmed unchanged since its last successful index pass
+        (indexed_at in the future, simulating "just indexed") must not be
+        re-walked -- proven by a file added afterward not showing up."""
+        root = tmp_path / 'CAM Files'
+        root.mkdir()
+        (root / 'a.mcam').write_text('x')
+        index = _make_index(tmp_path)
+        index.update_secondary([('CAM Files', str(root))])
+
+        with sqlite3.connect(str(index._db_path)) as conn:
+            conn.execute(
+                "UPDATE indexed_dirs SET indexed_at = ? WHERE kind='sec'",
+                (time.time() + 1000,),
+            )
+        (root / 'b.mcam').write_text('y')
+        index.update_secondary([('CAM Files', str(root))])
+
+        with sqlite3.connect(str(index._db_path)) as conn:
+            count = conn.execute("SELECT COUNT(*) FROM secondary_files").fetchone()[0]
+        assert count == 1, "a root marked fresh must not be re-walked"
+
+    def test_purges_rows_for_a_location_no_longer_configured(self, tmp_path):
+        root = tmp_path / 'CAM Files'
+        root.mkdir()
+        (root / 'a.mcam').write_text('x')
+        index = _make_index(tmp_path)
+        index.update_secondary([('CAM Files', str(root))])
+        with sqlite3.connect(str(index._db_path)) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM secondary_files").fetchone()[0] == 1
+
+        index.update_secondary([])
+
+        with sqlite3.connect(str(index._db_path)) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM secondary_files").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM indexed_dirs WHERE kind='sec'").fetchone()[0] == 0
+
+    def test_missing_root_is_skipped_without_raising(self, tmp_path):
+        index = _make_index(tmp_path)
+
+        index.update_secondary([('Missing', str(tmp_path / 'does_not_exist'))])
+
+        with sqlite3.connect(str(index._db_path)) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM secondary_files").fetchone()[0] == 0
+
+    def test_cancelled_mid_walk_leaves_no_partial_rows(self, tmp_path):
+        root = tmp_path / 'CAM Files'
+        root.mkdir()
+        (root / 'a.mcam').write_text('x')
+        (root / 'b.mcam').write_text('y')
+        index = _make_index(tmp_path)
+
+        index.update_secondary([('CAM Files', str(root))], cancelled=lambda: True)
+
+        with sqlite3.connect(str(index._db_path)) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM secondary_files").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM indexed_dirs WHERE kind='sec'").fetchone()[0] == 0
+
+
+class TestIsSecondaryRootIndexed:
+    """A cheap existence check only -- not a live staleness
+    re-verification. An earlier version did the same recursive mtime walk
+    is_fully_covered() uses for cf/bp, but that costs the same directory
+    walk as the indexing it's meant to short-circuit, and this is called
+    on every row selection rather than once per search -- on a real
+    multi-year CNC share that made every click as slow as the live scan
+    this feature exists to avoid (user report). A root modified since its
+    last index pass is acceptably stale until the next background
+    re-index/rebuild, same tradeoff bp_files already makes."""
+
+    def test_false_when_never_indexed(self, tmp_path):
+        root = tmp_path / 'CAM Files'
+        root.mkdir()
+        index = _make_index(tmp_path)
+
+        assert index.is_secondary_root_indexed(str(root)) is False
+
+    def test_true_right_after_indexing(self, tmp_path):
+        root = tmp_path / 'CAM Files'
+        root.mkdir()
+        index = _make_index(tmp_path)
+        index.update_secondary([('CAM Files', str(root))])
+
+        assert index.is_secondary_root_indexed(str(root)) is True
+
+    def test_still_true_after_root_modified_since_indexing(self, tmp_path):
+        """Deliberately does NOT re-verify freshness -- see class
+        docstring. A real re-index is still the background indexer's job,
+        just not re-triggered by every interactive row click."""
+        root = tmp_path / 'CAM Files'
+        root.mkdir()
+        index = _make_index(tmp_path)
+        index.update_secondary([('CAM Files', str(root))])
+
+        (root / 'new_subfolder').mkdir()  # changes root's own mtime
+
+        assert index.is_secondary_root_indexed(str(root)) is True
+
+    def test_query_failure_returns_false(self, tmp_path):
+        index = _make_index(tmp_path)
+        with sqlite3.connect(str(index._db_path)) as conn:
+            conn.execute("DROP TABLE indexed_dirs")
+
+        assert index.is_secondary_root_indexed(str(tmp_path)) is False
+
+
+class TestFindSecondaryFile:
+    def _index_with_files(self, tmp_path, *filenames):
+        root = tmp_path / 'CAM Files'
+        root.mkdir()
+        index = _make_index(tmp_path)
+        for i, name in enumerate(filenames):
+            (root / name).write_text('x')
+            os.utime(root / name, (time.time() + i, time.time() + i))
+        index.update_secondary([('CAM Files', str(root))])
+        return index, str(root)
+
+    def test_matches_case_insensitively(self, tmp_path):
+        index, root = self._index_with_files(tmp_path, 'dwg-a.mcam')
+
+        path = index.find_secondary_file(['DWG-A'], root)
+
+        assert path == os.path.join(root, 'dwg-a.mcam')
+
+    def test_returns_newest_matching_file(self, tmp_path):
+        index, root = self._index_with_files(tmp_path, '198-D-M49A_RevA.mcam', '198-D-M49A_RevB.mcam')
+
+        path = index.find_secondary_file(['198-D-M49A'], root)
+
+        assert path == os.path.join(root, '198-D-M49A_RevB.mcam')
+
+    def test_no_match_returns_none(self, tmp_path):
+        index, root = self._index_with_files(tmp_path, 'unrelated.mcam')
+
+        assert index.find_secondary_file(['198-D-M49A'], root) is None
+
+    def test_scoped_to_the_given_root_only(self, tmp_path):
+        root_a = tmp_path / 'CAM Files'
+        root_b = tmp_path / 'Posted Code'
+        root_a.mkdir()
+        root_b.mkdir()
+        (root_a / 'match.mcam').write_text('x')
+        (root_b / 'match.nc').write_text('x')
+        index = _make_index(tmp_path)
+        index.update_secondary([('CAM Files', str(root_a)), ('Posted Code', str(root_b))])
+
+        path = index.find_secondary_file(['match'], str(root_a))
+
+        assert path == os.path.join(str(root_a), 'match.mcam')
+
+    def test_blank_terms_returns_none_without_querying(self, tmp_path):
+        index, root = self._index_with_files(tmp_path, 'anything.mcam')
+
+        assert index.find_secondary_file([], root) is None
+
+
+class TestClearAllWipesSecondaryFiles:
+    def test_clear_all_wipes_secondary_files_and_their_indexed_dirs_rows(self, tmp_path):
+        root = tmp_path / 'CAM Files'
+        root.mkdir()
+        (root / 'a.mcam').write_text('x')
+        index = _make_index(tmp_path)
+        index.update_secondary([('CAM Files', str(root))])
+
+        index.clear_all()
+
+        with sqlite3.connect(str(index._db_path)) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM secondary_files").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM indexed_dirs WHERE kind='sec'").fetchone()[0] == 0

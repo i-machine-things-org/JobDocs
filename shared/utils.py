@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 import uuid
 from collections import OrderedDict
+from urllib.parse import unquote, urlparse
 from pathlib import Path
 from typing import Dict, Any, List, Tuple, Optional
 
@@ -119,6 +120,36 @@ def is_reparse_point(full_path: str) -> bool:
     if attrs == -1:  # INVALID_FILE_ATTRIBUTES
         return True
     return bool(attrs & 0x400)  # FILE_ATTRIBUTE_REPARSE_POINT
+
+
+def normalize_pasted_path(raw: str) -> str:
+    """Clean up a user-typed/pasted filesystem path.
+
+    Two real-world sources of a path that looks plausible but silently
+    fails os.path.isdir()/isfile(): Windows Explorer's "Copy as path"
+    wraps a multi-word path in double quotes, and dragging a folder from a
+    browser (or some file managers) yields a "file://" URI instead of a
+    plain path. Both parse as a path-shaped string, so there's nothing to
+    catch them short of normalizing before use -- found via a Secondary
+    Search Location silently dropped from
+    modules.search.module._get_secondary_locations() with no indication
+    why (user report, PR #367 follow-up).
+
+    Uses urllib.parse rather than Qt's QUrl so this stays usable from
+    non-GUI code (shared/utils.py has no Qt dependency anywhere else).
+    """
+    text = raw.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "'"):
+        text = text[1:-1].strip()
+    if text.lower().startswith('file://'):
+        local = unquote(urlparse(text).path)
+        # A Windows drive-letter URI ("file:///Z:/...") parses with a
+        # leading slash before the drive letter; strip it.
+        if re.match(r'^/[A-Za-z]:', local):
+            local = local[1:]
+        if local:
+            text = local
+    return text
 
 
 def is_kiosk_install() -> bool:
