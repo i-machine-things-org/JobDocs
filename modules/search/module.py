@@ -1691,10 +1691,13 @@ class SearchModule(BaseModule):
         selected row/search was the original implementation, correct but
         slow on a real network share with years of accumulated files
         (user report). Falls back to a live scan of just that one root
-        when the index hasn't caught up yet for it (never indexed, or
-        modified since -- see is_secondary_root_fresh()'s docstring) or
-        the index is unavailable, so results aren't simply empty before
-        the first post-launch index pass completes.
+        when it has never been indexed at all (see
+        is_secondary_root_indexed()'s docstring for why that's a cheap
+        existence check, not a live staleness re-verification -- the
+        latter costs the same directory walk as the scan it's meant to
+        replace, and this runs on every row selection) or the index is
+        unavailable, so results aren't simply empty before the first
+        post-launch index pass completes.
         """
         needles = [d.strip() for d in drawings if d.strip()]
         if not needles:
@@ -1719,7 +1722,7 @@ class SearchModule(BaseModule):
         if self._index is None:
             return None
         try:
-            if not self._index.is_secondary_root_fresh(dir_path):
+            if not self._index.is_secondary_root_indexed(dir_path):
                 return None
             return self._index.find_secondary_file(needles, dir_path)
         except sqlite3.Error as exc:

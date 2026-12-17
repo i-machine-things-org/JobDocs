@@ -470,7 +470,7 @@ class TestSearchFromIndexRefreshesSecondaryMatchesWithNoSelection:
         # under test here -- see TestFindSecondaryMatchInIndex below for
         # that) so this test exercises the real file on disk rather than
         # a MagicMock's own truthy default return value.
-        module._index.is_secondary_root_fresh.return_value = False
+        module._index.is_secondary_root_indexed.return_value = False
 
         result = module._search_from_index('50-02126', True, True, True, True, False)
 
@@ -482,15 +482,16 @@ class TestSearchFromIndexRefreshesSecondaryMatchesWithNoSelection:
 
 class TestFindSecondaryMatchInIndex:
     """_find_secondary_match_in_index() is the fast path _find_secondary_matches()
-    tries first -- only trusted when is_secondary_root_fresh() confirms the
-    index has actually caught up for that root (see that method's own
-    docstring for why "not fresh" and "confirmed no match" must both fall
-    through to a live scan, not just the latter)."""
+    tries first -- only trusted when is_secondary_root_indexed() confirms
+    the root has been indexed at all (a cheap existence check, not a live
+    staleness re-verification -- see that method's own docstring for why).
+    "never indexed" and "confirmed no match" must both fall through to a
+    live scan, not just the latter."""
 
-    def test_uses_the_index_when_root_is_fresh(self, tmp_path):
+    def test_uses_the_index_when_root_is_indexed(self, tmp_path):
         module = _make_bare_module(_context(tmp_path, {}))
         module._index = MagicMock()
-        module._index.is_secondary_root_fresh.return_value = True
+        module._index.is_secondary_root_indexed.return_value = True
         module._index.find_secondary_file.return_value = '/indexed/match.nc'
 
         result = module._find_secondary_match_in_index(['27173'], '/some/root')
@@ -498,10 +499,10 @@ class TestFindSecondaryMatchInIndex:
         assert result == '/indexed/match.nc'
         module._index.find_secondary_file.assert_called_once_with(['27173'], '/some/root')
 
-    def test_returns_none_when_root_is_not_fresh(self, tmp_path):
+    def test_returns_none_when_root_is_not_indexed(self, tmp_path):
         module = _make_bare_module(_context(tmp_path, {}))
         module._index = MagicMock()
-        module._index.is_secondary_root_fresh.return_value = False
+        module._index.is_secondary_root_indexed.return_value = False
 
         result = module._find_secondary_match_in_index(['27173'], '/some/root')
 
@@ -517,35 +518,35 @@ class TestFindSecondaryMatchInIndex:
     def test_returns_none_on_query_failure_instead_of_raising(self, tmp_path):
         module = _make_bare_module(_context(tmp_path, {}))
         module._index = MagicMock()
-        module._index.is_secondary_root_fresh.side_effect = sqlite3.Error("database is locked")
+        module._index.is_secondary_root_indexed.side_effect = sqlite3.Error("database is locked")
 
         assert module._find_secondary_match_in_index(['27173'], '/some/root') is None
 
 
-class TestFindSecondaryMatchesUsesIndexWhenFresh:
+class TestFindSecondaryMatchesUsesIndexWhenAvailable:
     def test_uses_indexed_result_instead_of_scanning_disk(self, tmp_path):
         """The configured root exists (so _get_secondary_locations() keeps
         it) but is otherwise empty -- a live-scan fallback would find
-        nothing here, so a returned match proves the (mocked) fresh index
+        nothing here, so a returned match proves the (mocked) indexed
         path was actually taken, not the live scan."""
         settings = {'secondary_search_locations': [{'label': 'CAM Files', 'path': str(tmp_path)}]}
         module = _make_bare_module(_context(tmp_path, settings))
         module._index = MagicMock()
-        module._index.is_secondary_root_fresh.return_value = True
+        module._index.is_secondary_root_indexed.return_value = True
         module._index.find_secondary_file.return_value = str(tmp_path / 'indexed_only.mcam')
 
         matches = module._find_secondary_matches(['27173'])
 
         assert matches == [('CAM Files', str(tmp_path / 'indexed_only.mcam'))]
 
-    def test_falls_back_to_live_scan_when_root_not_fresh(self, tmp_path):
+    def test_falls_back_to_live_scan_when_root_not_indexed(self, tmp_path):
         cam_dir = tmp_path / 'CAM Files'
         cam_dir.mkdir()
         (cam_dir / '27173_RevA.nc').write_text('x')
         settings = {'secondary_search_locations': [{'label': 'CAM Files', 'path': str(cam_dir)}]}
         module = _make_bare_module(_context(tmp_path, settings))
         module._index = MagicMock()
-        module._index.is_secondary_root_fresh.return_value = False
+        module._index.is_secondary_root_indexed.return_value = False
 
         matches = module._find_secondary_matches(['27173'])
 

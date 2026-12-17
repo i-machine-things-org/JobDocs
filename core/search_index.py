@@ -900,22 +900,35 @@ class SearchIndex:
                 logger.error("search_index: operational error during update_secondary: %s", exc)
                 raise
 
-    def is_secondary_root_fresh(self, root: str) -> bool:
-        """True if `root` has been fully indexed by update_secondary() and
-        is confirmed unchanged since (same recursive mtime check
-        update_secondary() itself uses to decide whether to re-walk).
+    def is_secondary_root_indexed(self, root: str) -> bool:
+        """True if `root` has been indexed by update_secondary() at least
+        once -- a cheap existence check only, not a live staleness
+        re-verification.
 
-        False covers both "never indexed yet" and "modified since", same
-        latitude is_fully_covered() gives cf/bp search -- the caller
-        (SearchModule._find_secondary_matches) falls back to a live scan
-        of just this one root when this returns False, rather than
-        showing a stale or empty result while the background indexer
-        hasn't caught up (e.g. right after this location was added in
-        Settings, or before the first post-launch index pass completes).
+        Deliberately NOT the same "confirmed unchanged since" check
+        is_fully_covered() uses for cf/bp (an earlier version of this
+        method did exactly that, via the same recursive-walk
+        _is_stale(recursive=True) update_secondary() itself uses to
+        decide whether to re-walk) -- that check costs the same
+        directory-tree walk as the indexing it's supposedly avoiding
+        (os.walk()'s underlying scandir() lists each directory's files
+        too, even though only `dirs` gets examined), and this method is
+        called on every single row selection, not once per search like
+        is_fully_covered() is. On a real multi-year CNC share that made
+        every click just as slow as the original live scan this feature
+        replaced (user report). A result only a background re-index can
+        resolve is acceptably stale between launches -- update_secondary()
+        itself still does the real recursive staleness check, just off
+        the GUI thread and once per launch (or manual rebuild) rather than
+        once per click.
         """
         try:
             with closing(self._connect(timeout=2.0)) as conn:
-                return not self._is_stale(conn, _norm_path(root), '', 'sec', recursive=True)
+                row = conn.execute(
+                    "SELECT 1 FROM indexed_dirs WHERE dir_path=? AND kind='sec' LIMIT 1",
+                    (_norm_path(root),),
+                ).fetchone()
+                return row is not None
         except sqlite3.Error:
             return False
 

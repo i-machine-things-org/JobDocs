@@ -1156,13 +1156,23 @@ class TestUpdateSecondary:
             assert conn.execute("SELECT COUNT(*) FROM indexed_dirs WHERE kind='sec'").fetchone()[0] == 0
 
 
-class TestIsSecondaryRootFresh:
+class TestIsSecondaryRootIndexed:
+    """A cheap existence check only -- not a live staleness
+    re-verification. An earlier version did the same recursive mtime walk
+    is_fully_covered() uses for cf/bp, but that costs the same directory
+    walk as the indexing it's meant to short-circuit, and this is called
+    on every row selection rather than once per search -- on a real
+    multi-year CNC share that made every click as slow as the live scan
+    this feature exists to avoid (user report). A root modified since its
+    last index pass is acceptably stale until the next background
+    re-index/rebuild, same tradeoff bp_files already makes."""
+
     def test_false_when_never_indexed(self, tmp_path):
         root = tmp_path / 'CAM Files'
         root.mkdir()
         index = _make_index(tmp_path)
 
-        assert index.is_secondary_root_fresh(str(root)) is False
+        assert index.is_secondary_root_indexed(str(root)) is False
 
     def test_true_right_after_indexing(self, tmp_path):
         root = tmp_path / 'CAM Files'
@@ -1170,9 +1180,12 @@ class TestIsSecondaryRootFresh:
         index = _make_index(tmp_path)
         index.update_secondary([('CAM Files', str(root))])
 
-        assert index.is_secondary_root_fresh(str(root)) is True
+        assert index.is_secondary_root_indexed(str(root)) is True
 
-    def test_false_after_root_modified_since_indexing(self, tmp_path):
+    def test_still_true_after_root_modified_since_indexing(self, tmp_path):
+        """Deliberately does NOT re-verify freshness -- see class
+        docstring. A real re-index is still the background indexer's job,
+        just not re-triggered by every interactive row click."""
         root = tmp_path / 'CAM Files'
         root.mkdir()
         index = _make_index(tmp_path)
@@ -1180,7 +1193,14 @@ class TestIsSecondaryRootFresh:
 
         (root / 'new_subfolder').mkdir()  # changes root's own mtime
 
-        assert index.is_secondary_root_fresh(str(root)) is False
+        assert index.is_secondary_root_indexed(str(root)) is True
+
+    def test_query_failure_returns_false(self, tmp_path):
+        index = _make_index(tmp_path)
+        with sqlite3.connect(str(index._db_path)) as conn:
+            conn.execute("DROP TABLE indexed_dirs")
+
+        assert index.is_secondary_root_indexed(str(tmp_path)) is False
 
 
 class TestFindSecondaryFile:
